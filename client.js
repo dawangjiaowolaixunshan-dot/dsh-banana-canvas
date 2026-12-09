@@ -40,6 +40,8 @@ window.__ModuleLoader__.load({
       { id: "auto", label: "⚡ 智能接力", shortLabel: "智能接力" },
       { id: "gflow", label: "GFlow", shortLabel: "GFlow" },
       { id: "gemini-web", label: "Gemini 网页", shortLabel: "Gemini 网页" },
+      { id: "chatgpt-web", label: "ChatGPT 网页", shortLabel: "ChatGPT 网页" },
+      { id: "openai-compat", label: "OpenAI 兼容接口", shortLabel: "OpenAI 兼容" },
       { id: "localai", label: "本地 LocalAI", shortLabel: "本地 LocalAI" },
     ];
 
@@ -59,6 +61,8 @@ window.__ModuleLoader__.load({
       const p = String(provider || "").toLowerCase();
       const m = String(model || "").toLowerCase();
       if (p === "gemini-web") return "🌐 Gemini 网页";
+      if (p === "chatgpt-web") return "💬 ChatGPT 网页";
+      if (p === "openai-compat") return `🔌 ${model || "OpenAI 兼容"}`;
       if (p === "localai") {
         if (m === "noctq" || m === "noctq-edit") return "🖥️ 本地 NoctQ V4";
         return "🖥️ 本地 Qwen2.1";
@@ -1634,6 +1638,266 @@ window.__ModuleLoader__.load({
         );
       }
 
+      function ProviderConfigModal({ initialConfig, onClose, onSaved }) {
+        const [profiles, setProfiles] = useState(() =>
+          (initialConfig?.openaiProfiles || []).map((p) => ({
+            ...p,
+            apiKeyInput: "",
+            clearApiKey: false,
+          })),
+        );
+        const [activeId, setActiveId] = useState(
+          initialConfig?.activeOpenAiProfileId || initialConfig?.openaiProfiles?.[0]?.id || "",
+        );
+        const [mcpUrl, setMcpUrl] = useState(initialConfig?.browserOsMcpUrl || "http://127.0.0.1:9010/mcp");
+        const [saving, setSaving] = useState(false);
+
+        const updateProfile = (idx, patch) => {
+          setProfiles((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+        };
+
+        const addCustomProfile = () => {
+          const newId = `custom-${Date.now().toString(36).slice(-5)}`;
+          const next = {
+            id: newId,
+            name: "自定义接口",
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-image-1",
+            supportsEdit: true,
+            hasApiKey: false,
+            apiKeyMasked: "",
+            apiKeyInput: "",
+            clearApiKey: false,
+          };
+          setProfiles((prev) => [...prev, next]);
+          setActiveId(newId);
+        };
+
+        const removeProfile = (idx) => {
+          setProfiles((prev) => {
+            if (prev.length <= 1) return prev;
+            const target = prev[idx];
+            const rest = prev.filter((_, i) => i !== idx);
+            if (target && target.id === activeId && rest[0]) {
+              setActiveId(rest[0].id);
+            }
+            return rest;
+          });
+        };
+
+        const handleSave = async () => {
+          setSaving(true);
+          try {
+            const payload = {
+              activeOpenAiProfileId: activeId,
+              browserOsMcpUrl: mcpUrl.trim(),
+              openaiProfiles: profiles.map((p) => ({
+                id: p.id,
+                name: p.name,
+                baseUrl: p.baseUrl,
+                model: p.model,
+                supportsEdit: Boolean(p.supportsEdit),
+                apiKey: p.apiKeyInput ? p.apiKeyInput.trim() : undefined,
+                clearApiKey: Boolean(p.clearApiKey),
+              })),
+            };
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/providers-config"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(payload),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              alert(data?.error || "保存通道配置失败");
+              return;
+            }
+            onSaved(data.config);
+            onClose();
+          } finally {
+            setSaving(false);
+          }
+        };
+
+        const cardStyle = {
+          width: "min(680px, 92vw)",
+          maxHeight: "84vh",
+          overflowY: "auto",
+          background: "rgba(22, 23, 28, 0.96)",
+          color: "#f4f4f5",
+          border: "1px solid rgba(255,255,255,0.14)",
+          borderRadius: "16px",
+          padding: "20px",
+          boxShadow: "0 24px 64px rgba(0,0,0,0.55)",
+          display: "flex",
+          flexDirection: "column",
+          gap: "14px",
+        };
+        const inputStyle = {
+          width: "100%",
+          boxSizing: "border-box",
+          padding: "7px 10px",
+          borderRadius: "8px",
+          border: "1px solid rgba(255,255,255,0.16)",
+          background: "rgba(255,255,255,0.06)",
+          color: "#f4f4f5",
+          fontSize: "12px",
+          outline: "none",
+        };
+
+        return h(
+          "div",
+          {
+            className: "dbc-modal-backdrop",
+            onClick: (e) => {
+              if (e.target === e.currentTarget) onClose();
+            },
+          },
+          h(
+            "div",
+            { style: cardStyle, onClick: (e) => e.stopPropagation() },
+            h(
+              "div",
+              { style: { display: "flex", justifyContent: "space-between", alignItems: "center" } },
+              h("div", { style: { fontSize: "15px", fontWeight: 600 } }, "⚙ 多引擎生图通道配置"),
+              h("button", { className: "dbc-pill-btn", onClick: onClose }, "✕"),
+            ),
+            h(
+              "div",
+              { style: { fontSize: "12px", color: "#a1a1aa", lineHeight: 1.5 } },
+              "支持 OpenAI 官方 GPT Image、火山豆包 Seedream、硅基流动 FLUX 及任意 OpenAI 兼容中转站。密钥仅存于本机（0600 权限），页面不回显明文。",
+            ),
+            profiles.map((p, idx) =>
+              h(
+                "div",
+                {
+                  key: p.id,
+                  style: {
+                    padding: "12px",
+                    borderRadius: "12px",
+                    border:
+                      p.id === activeId
+                        ? "1px solid rgba(99,102,241,0.75)"
+                        : "1px solid rgba(255,255,255,0.10)",
+                    background: "rgba(255,255,255,0.03)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: "8px",
+                  },
+                },
+                h(
+                  "div",
+                  { style: { display: "flex", alignItems: "center", gap: "8px" } },
+                  h("input", {
+                    type: "radio",
+                    name: "dbc-active-profile",
+                    checked: p.id === activeId,
+                    onChange: () => setActiveId(p.id),
+                    title: "设为默认预设",
+                  }),
+                  h("input", {
+                    style: { ...inputStyle, flex: 1, fontWeight: 600 },
+                    value: p.name,
+                    placeholder: "预设名称",
+                    onChange: (e) => updateProfile(idx, { name: e.target.value }),
+                  }),
+                  h(
+                    "span",
+                    {
+                      style: {
+                        fontSize: "11px",
+                        padding: "2px 8px",
+                        borderRadius: "999px",
+                        background: p.hasApiKey ? "rgba(34,197,94,0.18)" : "rgba(245,158,11,0.16)",
+                        color: p.hasApiKey ? "#86efac" : "#fcd34d",
+                      },
+                    },
+                    p.hasApiKey ? `已配 (${p.apiKeyMasked})` : "未配密钥",
+                  ),
+                  profiles.length > 1
+                    ? h(
+                        "button",
+                        {
+                          className: "dbc-pill-btn",
+                          onClick: () => removeProfile(idx),
+                          title: "删除预设",
+                        },
+                        "删",
+                      )
+                    : null,
+                ),
+                h(
+                  "div",
+                  { style: { display: "grid", gridTemplateColumns: "1.4fr 1fr", gap: "8px" } },
+                  h("input", {
+                    style: inputStyle,
+                    value: p.baseUrl,
+                    placeholder: "接口地址，如 https://api.openai.com/v1",
+                    onChange: (e) => updateProfile(idx, { baseUrl: e.target.value }),
+                  }),
+                  h("input", {
+                    style: inputStyle,
+                    value: p.model,
+                    placeholder: "模型名，如 gpt-image-1",
+                    onChange: (e) => updateProfile(idx, { model: e.target.value }),
+                  }),
+                ),
+                h(
+                  "div",
+                  { style: { display: "flex", alignItems: "center", gap: "8px" } },
+                  h("input", {
+                    type: "password",
+                    style: { ...inputStyle, flex: 1 },
+                    value: p.apiKeyInput,
+                    placeholder: p.hasApiKey ? `留空保持现有密钥（${p.apiKeyMasked}）` : "输入 API Key（sk-...）",
+                    onChange: (e) => updateProfile(idx, { apiKeyInput: e.target.value, clearApiKey: false }),
+                  }),
+                  h(
+                    "label",
+                    { style: { fontSize: "11px", display: "flex", alignItems: "center", gap: "4px", whiteSpace: "nowrap" } },
+                    h("input", {
+                      type: "checkbox",
+                      checked: Boolean(p.supportsEdit),
+                      onChange: (e) => updateProfile(idx, { supportsEdit: e.target.checked }),
+                    }),
+                    "支持改图",
+                  ),
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { style: { display: "flex", alignItems: "center", gap: "8px" } },
+              h("span", { style: { fontSize: "12px", color: "#a1a1aa", whiteSpace: "nowrap" } }, "BrowserOS MCP："),
+              h("input", {
+                style: { ...inputStyle, flex: 1 },
+                value: mcpUrl,
+                placeholder: "http://127.0.0.1:9010/mcp",
+                onChange: (e) => setMcpUrl(e.target.value),
+              }),
+            ),
+            h(
+              "div",
+              { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "4px" } },
+              h("button", { className: "dbc-pill-btn", onClick: addCustomProfile }, "+ 新增接口预设"),
+              h(
+                "div",
+                { style: { display: "flex", gap: "8px" } },
+                h("button", { className: "dbc-pill-btn", onClick: onClose }, "取消"),
+                h(
+                  "button",
+                  {
+                    className: "dbc-send-btn",
+                    disabled: saving,
+                    onClick: () => void handleSave(),
+                  },
+                  saving ? "保存中…" : "保存配置",
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
       return function BananaCanvasPanel(props) {
         const propSessionId = props?.scope?.sessionId || props?.sessionId || "";
         const initialImagePath = props?.initialImagePath || "";
@@ -1645,6 +1909,7 @@ window.__ModuleLoader__.load({
         const [settings, setSettings] = useState({
           provider: "auto",
           localaiPreset: "qwen21",
+          openaiProfileId: "",
           model: "nano3",
           aspect: "1:1",
           count: 1,
@@ -1653,6 +1918,7 @@ window.__ModuleLoader__.load({
           workspaceDir: "",
         });
         const [health, setHealth] = useState(null);
+        const [showConfigModal, setShowConfigModal] = useState(false);
         const [selectedIds, setSelectedIds] = useState([]);
         const [promptText, setPromptText] = useState("");
         const [activeJobs, setActiveJobs] = useState([]);
@@ -2159,6 +2425,7 @@ window.__ModuleLoader__.load({
               mode: refNodes.length > 0 ? "i2i" : "t2i",
               provider: settings.provider || "auto",
               localaiPreset: settings.localaiPreset || "qwen21",
+              openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
               prompt: clean,
               model: settings.model,
               aspect: settings.aspect,
@@ -2197,6 +2464,7 @@ window.__ModuleLoader__.load({
               mode: "i2i",
               provider: settings.provider || "auto",
               localaiPreset: settings.localaiPreset || "qwen21",
+              openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
               prompt,
               model: settings.model,
               aspect: settings.aspect,
@@ -2324,6 +2592,11 @@ window.__ModuleLoader__.load({
         const gflowCount = health?.providers?.gflow?.dailyCount ?? health?.usage?.gflow ?? 0;
         const gflowLimit = health?.providers?.gflow?.dailyLimit ?? health?.usage?.gflowLimit ?? 60;
         const webOnline = Boolean(health?.providers?.geminiWeb?.ok);
+        const chatgptWebOnline = Boolean(health?.providers?.chatgptWeb?.ok);
+        const openaiReady = Boolean(health?.providers?.openaiCompat?.ok);
+        const openaiProfiles = health?.providerConfig?.openaiProfiles || [];
+        const activeOpenAiProfileId =
+          settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || openaiProfiles[0]?.id || "";
         const currentProvider = settings.provider || "auto";
         const gridStep = Math.max(12, Math.round(24 * viewport.zoom));
 
@@ -2369,6 +2642,15 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dbc-corner dbc-corner--right" },
+            h(
+              "button",
+              {
+                className: "dbc-pill-btn",
+                onClick: () => setShowConfigModal(true),
+                title: "配置 OpenAI 兼容接口（GPT Image / 豆包 / FLUX 等）与 BrowserOS 地址",
+              },
+              openaiReady ? "⚙ 通道" : "⚙ 配接口",
+            ),
             h("button", { className: "dbc-pill-btn", onClick: handleFitView }, "适应画面"),
             h(
               "button",
@@ -2689,6 +2971,8 @@ window.__ModuleLoader__.load({
                 h("option", { value: "auto" }, "⚡ 智能接力"),
                 h("option", { value: "gflow" }, `GFlow (已用 ${gflowCount}/${gflowLimit})`),
                 h("option", { value: "gemini-web" }, `Gemini 网页 (${webOnline ? "在线" : "离线"})`),
+                h("option", { value: "chatgpt-web" }, `ChatGPT 网页 (${chatgptWebOnline ? "在线" : "离线"})`),
+                h("option", { value: "openai-compat" }, `OpenAI 兼容 (${openaiReady ? "已配" : "未配密钥"})`),
                 h("option", { value: "localai" }, "本地 LocalAI"),
               ),
 
@@ -2708,21 +2992,47 @@ window.__ModuleLoader__.load({
                     },
                     LOCALAI_PRESET_OPTIONS.map((p) => h("option", { key: p.id, value: p.id }, p.label)),
                   )
-                : h(
-                    "select",
-                    {
-                      className: "dbc-select",
-                      title: "模型",
-                      value: settings.model,
-                      disabled: currentProvider === "gemini-web",
-                      onChange: (e) => {
-                        const next = { ...settings, model: e.target.value };
-                        setSettings(next);
-                        scheduleSaveState(viewport, nodes, edges, next);
+                : currentProvider === "openai-compat"
+                  ? h(
+                      "select",
+                      {
+                        className: "dbc-select",
+                        title: "OpenAI 兼容预设（可在右上角「⚙ 通道」编辑或新增）",
+                        value: activeOpenAiProfileId,
+                        onChange: (e) => {
+                          if (e.target.value === "__open_cfg__") {
+                            setShowConfigModal(true);
+                            return;
+                          }
+                          const next = { ...settings, openaiProfileId: e.target.value };
+                          setSettings(next);
+                          scheduleSaveState(viewport, nodes, edges, next);
+                        },
                       },
-                    },
-                    models.map((m) => h("option", { key: m.id, value: m.id }, m.shortLabel || m.label)),
-                  ),
+                      openaiProfiles.map((p) =>
+                        h(
+                          "option",
+                          { key: p.id, value: p.id },
+                          `${p.name}${p.hasApiKey ? "" : " (未配密钥)"}`,
+                        ),
+                      ),
+                      h("option", { value: "__open_cfg__" }, "⚙ 配置 / 新增接口…"),
+                    )
+                  : h(
+                      "select",
+                      {
+                        className: "dbc-select",
+                        title: "模型",
+                        value: settings.model,
+                        disabled: currentProvider === "gemini-web" || currentProvider === "chatgpt-web",
+                        onChange: (e) => {
+                          const next = { ...settings, model: e.target.value };
+                          setSettings(next);
+                          scheduleSaveState(viewport, nodes, edges, next);
+                        },
+                      },
+                      models.map((m) => h("option", { key: m.id, value: m.id }, m.shortLabel || m.label)),
+                    ),
 
               // 3. 画幅
               h(
@@ -2747,7 +3057,10 @@ window.__ModuleLoader__.load({
                   className: "dbc-select",
                   title: "生成张数",
                   value: String(settings.count),
-                  disabled: currentProvider === "localai" || currentProvider === "gemini-web",
+                  disabled:
+                    currentProvider === "localai" ||
+                    currentProvider === "gemini-web" ||
+                    currentProvider === "chatgpt-web",
                   onChange: (e) => {
                     const next = { ...settings, count: Number(e.target.value) };
                     setSettings(next);
@@ -2764,7 +3077,11 @@ window.__ModuleLoader__.load({
                   className: "dbc-select",
                   title: "思考强度",
                   value: settings.thinkingLevel || "",
-                  disabled: currentProvider === "localai" || currentProvider === "gemini-web",
+                  disabled:
+                    currentProvider === "localai" ||
+                    currentProvider === "gemini-web" ||
+                    currentProvider === "chatgpt-web" ||
+                    currentProvider === "openai-compat",
                   onChange: (e) => {
                     const next = { ...settings, thinkingLevel: e.target.value };
                     setSettings(next);
@@ -2792,6 +3109,17 @@ window.__ModuleLoader__.load({
                 beforeNode: comparePair.before,
                 afterNode: comparePair.after,
                 onClose: () => setComparePair(null),
+              })
+            : null,
+
+          showConfigModal
+            ? h(ProviderConfigModal, {
+                initialConfig: health?.providerConfig,
+                onClose: () => setShowConfigModal(false),
+                onSaved: () => {
+                  showToast("通道配置已保存");
+                  void refreshHealth();
+                },
               })
             : null,
 

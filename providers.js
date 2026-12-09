@@ -8,20 +8,56 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
 export const DEFAULT_BROWSEROS_MCP_URL =
   process.env.DSH_BANANA_BROWSEROS_MCP_URL || "http://127.0.0.1:9010/mcp";
 export const DEFAULT_LOCALAI_BROKER_PATH =
-  process.env.DSH_BANANA_LOCALAI_BROKER || "/Users/leidai/LocalAI/tools/media/media_broker.py";
+  process.env.DSH_BANANA_LOCALAI_BROKER || join(homedir(), "LocalAI", "tools", "media", "media_broker.py");
 export const DEFAULT_LOCALAI_INBOX_DIR =
-  process.env.DSH_BANANA_LOCALAI_INBOX || "/Users/leidai/LocalAI/assets/image-lab/inbox";
+  process.env.DSH_BANANA_LOCALAI_INBOX || join(homedir(), "LocalAI", "assets", "image-lab", "inbox");
 export const DEFAULT_LOCALAI_OUTPUTS_DIR =
-  process.env.DSH_BANANA_LOCALAI_OUTPUTS || "/Users/leidai/LocalAI/assets/image-lab/outputs";
+  process.env.DSH_BANANA_LOCALAI_OUTPUTS || join(homedir(), "LocalAI", "assets", "image-lab", "outputs");
 export const DEFAULT_GFLOW_DAILY_LIMIT = 60;
 
-export const SUPPORTED_PROVIDERS = ["auto", "gflow", "gemini-web", "localai"];
+export const SUPPORTED_PROVIDERS = ["auto", "gflow", "gemini-web", "chatgpt-web", "openai-compat", "localai"];
 export const LOCALAI_PRESETS = ["qwen21", "noctq", "edit21", "noctq-edit"];
+
+export const DEFAULT_OPENAI_PROFILES = [
+  {
+    id: "openai-gpt-image",
+    name: "OpenAI GPT Image",
+    baseUrl: "https://api.openai.com/v1",
+    model: "gpt-image-1",
+    apiKey: "",
+    supportsEdit: true,
+  },
+  {
+    id: "doubao-seedream",
+    name: "火山豆包 Seedream",
+    baseUrl: "https://ark.cn-beijing.volces.com/api/v3",
+    model: "doubao-seedream-3-0-t2i-250415",
+    apiKey: "",
+    supportsEdit: false,
+  },
+  {
+    id: "siliconflow-flux",
+    name: "硅基流动 FLUX",
+    baseUrl: "https://api.siliconflow.cn/v1",
+    model: "black-forest-labs/FLUX.1-schnell",
+    apiKey: "",
+    supportsEdit: false,
+  },
+];
+
+export const OPENAI_ASPECT_SIZES = {
+  "1:1": "1024x1024",
+  "16:9": "1536x1024",
+  "9:16": "1024x1536",
+  "4:3": "1536x1024",
+  "3:4": "1024x1536",
+};
 
 export const LOCALAI_ASPECT_DIMENSIONS = {
   "1:1": { width: 1024, height: 1024 },
@@ -53,6 +89,10 @@ export function formatLocalDateKey(date = new Date()) {
 export function normalizeProvider(raw) {
   const s = String(raw || "auto").trim().toLowerCase();
   if (s === "gemini" || s === "web" || s === "gemini_web") return "gemini-web";
+  if (s === "chatgpt" || s === "chatgpt_web" || s === "gpt-web" || s === "gpt_web") return "chatgpt-web";
+  if (s === "openai" || s === "openai_compat" || s === "gpt-image" || s === "api" || s === "custom-api") {
+    return "openai-compat";
+  }
   if (s === "local" || s === "local-ai") return "localai";
   return SUPPORTED_PROVIDERS.includes(s) ? s : "auto";
 }
@@ -118,6 +158,8 @@ export class UsageTracker {
       counts: {
         gflow: 0,
         "gemini-web": 0,
+        "chatgpt-web": 0,
+        "openai-compat": 0,
         localai: 0,
       },
       updatedAt: Date.now(),
@@ -140,6 +182,8 @@ export class UsageTracker {
         counts: {
           gflow: Math.max(0, Number(counts.gflow) || 0),
           "gemini-web": Math.max(0, Number(counts["gemini-web"]) || 0),
+          "chatgpt-web": Math.max(0, Number(counts["chatgpt-web"]) || 0),
+          "openai-compat": Math.max(0, Number(counts["openai-compat"]) || 0),
           localai: Math.max(0, Number(counts.localai) || 0),
         },
         updatedAt: Number(parsed.updatedAt) || Date.now(),
@@ -160,17 +204,23 @@ export class UsageTracker {
     const rec = this._loadRaw();
     const gflowCount = rec.counts.gflow;
     const geminiWebCount = rec.counts["gemini-web"];
+    const chatgptWebCount = rec.counts["chatgpt-web"] || 0;
+    const openaiCompatCount = rec.counts["openai-compat"] || 0;
     const localaiCount = rec.counts.localai;
     return {
       date: rec.date,
       gflow: gflowCount,
       "gemini-web": geminiWebCount,
       geminiWeb: geminiWebCount,
+      "chatgpt-web": chatgptWebCount,
+      chatgptWeb: chatgptWebCount,
+      "openai-compat": openaiCompatCount,
+      openaiCompat: openaiCompatCount,
       localai: localaiCount,
       gflowLimit: this.gflowDailyLimit,
       gflowRemaining: Math.max(0, this.gflowDailyLimit - gflowCount),
       gflowLimitReached: gflowCount >= this.gflowDailyLimit,
-      total: gflowCount + geminiWebCount + localaiCount,
+      total: gflowCount + geminiWebCount + chatgptWebCount + openaiCompatCount + localaiCount,
       updatedAt: rec.updatedAt,
     };
   }
@@ -179,7 +229,13 @@ export class UsageTracker {
     const key = normalizeProvider(provider);
     const inc = Math.max(0, Number.parseInt(String(imageCount ?? 1), 10) || 0);
     const rec = this._loadRaw();
-    if (key === "gflow" || key === "gemini-web" || key === "localai") {
+    if (
+      key === "gflow" ||
+      key === "gemini-web" ||
+      key === "chatgpt-web" ||
+      key === "openai-compat" ||
+      key === "localai"
+    ) {
       rec.counts[key] = (rec.counts[key] || 0) + inc;
     }
     rec.updatedAt = Date.now();
@@ -1281,7 +1337,687 @@ export async function runLocalAiImageGeneration({
 }
 
 // ============================================================================
-// 5. 智能接力路由器（executeWithProviderRouter）
+// 5. OpenAI 兼容生图通道配置管理（支持 GPT Image / 豆包 / 硅基流动 / 中转站）
+// ============================================================================
+
+export function maskSecret(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (s.length <= 8) return `${s.slice(0, 2)}***`;
+  return `${s.slice(0, 4)}***${s.slice(-4)}`;
+}
+
+export function sanitizeOpenAiProfile(raw, existingMap = new Map()) {
+  if (!raw || typeof raw !== "object") return null;
+  const id = String(raw.id || "").trim().replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48) || `custom-${randomUUID().slice(0, 6)}`;
+  const prev = existingMap.get(id);
+  const name = String(raw.name || prev?.name || id).trim().slice(0, 60) || id;
+  const baseUrl = String(raw.baseUrl || prev?.baseUrl || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
+  const model = String(raw.model || prev?.model || "gpt-image-1").trim().slice(0, 120) || "gpt-image-1";
+  const supportsEdit = raw.supportsEdit !== undefined ? Boolean(raw.supportsEdit) : prev ? Boolean(prev.supportsEdit) : true;
+
+  let apiKey = prev?.apiKey || "";
+  if (raw.clearApiKey === true) {
+    apiKey = "";
+  } else if (typeof raw.apiKey === "string") {
+    const trimmed = raw.apiKey.trim();
+    if (trimmed && !trimmed.includes("***")) {
+      apiKey = trimmed;
+    }
+  }
+
+  return {
+    id,
+    name,
+    baseUrl,
+    model,
+    apiKey,
+    supportsEdit,
+  };
+}
+
+export class ProviderConfigStore {
+  constructor(baseDir) {
+    this.baseDir = baseDir;
+    this.filePath = join(baseDir, "providers-config.json");
+  }
+
+  _defaultConfig() {
+    const envKey = String(process.env.DSH_BANANA_OPENAI_API_KEY || process.env.OPENAI_API_KEY || "").trim();
+    const envBase = String(process.env.DSH_BANANA_OPENAI_BASE_URL || process.env.OPENAI_BASE_URL || "").trim().replace(/\/+$/, "");
+    const envModel = String(process.env.DSH_BANANA_OPENAI_MODEL || "").trim();
+    const profiles = DEFAULT_OPENAI_PROFILES.map((item, idx) => ({
+      ...item,
+      baseUrl: idx === 0 && envBase ? envBase : item.baseUrl,
+      model: idx === 0 && envModel ? envModel : item.model,
+      apiKey: idx === 0 && envKey ? envKey : item.apiKey,
+    }));
+    return {
+      version: 1,
+      activeOpenAiProfileId: profiles[0].id,
+      openaiProfiles: profiles,
+      browserOsMcpUrl: DEFAULT_BROWSEROS_MCP_URL,
+      updatedAt: Date.now(),
+    };
+  }
+
+  loadRaw() {
+    const fallback = this._defaultConfig();
+    if (!existsSync(this.filePath)) return fallback;
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
+      const rawProfiles = Array.isArray(parsed?.openaiProfiles) ? parsed.openaiProfiles : [];
+      const profiles = rawProfiles.map((p) => sanitizeOpenAiProfile(p)).filter(Boolean);
+      const finalProfiles = profiles.length > 0 ? profiles : fallback.openaiProfiles;
+      const activeId = String(parsed?.activeOpenAiProfileId || finalProfiles[0].id);
+      const hasActive = finalProfiles.some((p) => p.id === activeId);
+      return {
+        version: 1,
+        activeOpenAiProfileId: hasActive ? activeId : finalProfiles[0].id,
+        openaiProfiles: finalProfiles,
+        browserOsMcpUrl: String(parsed?.browserOsMcpUrl || DEFAULT_BROWSEROS_MCP_URL).trim() || DEFAULT_BROWSEROS_MCP_URL,
+        updatedAt: Number(parsed?.updatedAt) || Date.now(),
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  save(patch = {}) {
+    const current = this.loadRaw();
+    const existingMap = new Map(current.openaiProfiles.map((p) => [p.id, p]));
+    let nextProfiles = current.openaiProfiles;
+    if (Array.isArray(patch.openaiProfiles)) {
+      const cleaned = patch.openaiProfiles.map((p) => sanitizeOpenAiProfile(p, existingMap)).filter(Boolean);
+      if (cleaned.length > 0) nextProfiles = cleaned;
+    }
+    const candidateActive = String(patch.activeOpenAiProfileId || current.activeOpenAiProfileId || nextProfiles[0].id);
+    const activeOpenAiProfileId = nextProfiles.some((p) => p.id === candidateActive)
+      ? candidateActive
+      : nextProfiles[0].id;
+    const browserOsMcpUrl =
+      typeof patch.browserOsMcpUrl === "string" && patch.browserOsMcpUrl.trim()
+        ? patch.browserOsMcpUrl.trim()
+        : current.browserOsMcpUrl;
+
+    const next = {
+      version: 1,
+      activeOpenAiProfileId,
+      openaiProfiles: nextProfiles,
+      browserOsMcpUrl,
+      updatedAt: Date.now(),
+    };
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    writeFileSync(tmpPath, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, this.filePath);
+    return this.getPublicConfig();
+  }
+
+  getActiveOpenAiProfile(profileId = "") {
+    const cfg = this.loadRaw();
+    const wanted = String(profileId || cfg.activeOpenAiProfileId || "").trim();
+    return cfg.openaiProfiles.find((p) => p.id === wanted) || cfg.openaiProfiles[0] || null;
+  }
+
+  getPublicConfig() {
+    const cfg = this.loadRaw();
+    return {
+      activeOpenAiProfileId: cfg.activeOpenAiProfileId,
+      browserOsMcpUrl: cfg.browserOsMcpUrl,
+      openaiProfiles: cfg.openaiProfiles.map((p) => ({
+        id: p.id,
+        name: p.name,
+        baseUrl: p.baseUrl,
+        model: p.model,
+        supportsEdit: Boolean(p.supportsEdit),
+        hasApiKey: Boolean(p.apiKey),
+        apiKeyMasked: maskSecret(p.apiKey),
+      })),
+      updatedAt: cfg.updatedAt,
+    };
+  }
+}
+
+export function getOpenAiImageSize(aspect = "1:1") {
+  const key = String(aspect || "1:1").trim();
+  return OPENAI_ASPECT_SIZES[key] || "1024x1024";
+}
+
+export function probeOpenAiCompat(configStore) {
+  const pub = configStore ? configStore.getPublicConfig() : { openaiProfiles: [], activeOpenAiProfileId: "" };
+  const active =
+    pub.openaiProfiles.find((p) => p.id === pub.activeOpenAiProfileId) || pub.openaiProfiles[0] || null;
+  const readyProfiles = pub.openaiProfiles.filter((p) => p.hasApiKey && p.baseUrl && p.model);
+  return {
+    ok: readyProfiles.length > 0,
+    activeProfileId: active?.id || "",
+    activeProfileName: active?.name || "",
+    readyCount: readyProfiles.length,
+    profiles: pub.openaiProfiles,
+    error: readyProfiles.length > 0 ? undefined : "尚未配置 API Key，请在画布右上角「通道配置」中填入密钥",
+  };
+}
+
+function guessMimeByExt(filePath) {
+  const ext = extname(String(filePath || "")).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
+  if (ext === ".webp") return "image/webp";
+  if (ext === ".gif") return "image/gif";
+  return "image/png";
+}
+
+export async function runOpenAiCompatImageGeneration({
+  prompt = "",
+  aspect = "1:1",
+  count = 1,
+  refPaths = [],
+  profile = null,
+  outputDir,
+  fetchImpl = globalThis.fetch,
+  signal,
+  onProgress,
+} = {}) {
+  const cleanPrompt = String(prompt || "").trim();
+  if (!cleanPrompt) throw new Error("OpenAI 兼容通道生图提示词不能为空");
+  if (!outputDir) throw new Error("OpenAI 兼容通道缺少 outputDir 参数");
+  if (!profile || !profile.baseUrl || !profile.model) {
+    throw new Error("未选择有效的 OpenAI 兼容通道预设，请先在「通道配置」中设置接口地址和模型");
+  }
+  if (!profile.apiKey) {
+    throw new Error(`通道「${profile.name || profile.id}」尚未填写 API Key，请在画布右上角「通道配置」中补充密钥`);
+  }
+
+  const baseUrl = String(profile.baseUrl).replace(/\/+$/, "");
+  const model = String(profile.model).trim();
+  const n = Math.max(1, Math.min(4, Number.parseInt(String(count ?? 1), 10) || 1));
+  const size = getOpenAiImageSize(aspect);
+  const validRefs = Array.isArray(refPaths) ? refPaths.filter((p) => p && existsSync(p)) : [];
+  const useEditEndpoint = validRefs.length > 0 && profile.supportsEdit !== false;
+
+  onProgress?.(
+    `正在调用 ${profile.name || model}（${useEditEndpoint ? "参考图改图" : "文生图"}，${size}，${n} 张）…`,
+  );
+
+  let resp;
+  if (useEditEndpoint) {
+    const form = new FormData();
+    form.append("model", model);
+    form.append("prompt", cleanPrompt);
+    form.append("n", String(n));
+    form.append("size", size);
+    const fieldName = validRefs.length > 1 ? "image[]" : "image";
+    for (const refPath of validRefs.slice(0, 6)) {
+      const bytes = readFileSync(refPath);
+      const mime = guessMimeByExt(refPath);
+      const blob = new Blob([bytes], { type: mime });
+      form.append(fieldName, blob, basename(refPath) || "reference.png");
+    }
+    resp = await fetchImpl(`${baseUrl}/images/edits`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${profile.apiKey}`,
+      },
+      body: form,
+      signal,
+    });
+  } else {
+    resp = await fetchImpl(`${baseUrl}/images/generations`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${profile.apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        prompt: cleanPrompt,
+        n,
+        size,
+      }),
+      signal,
+    });
+  }
+
+  const rawText = await resp.text();
+  let parsed = null;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    parsed = null;
+  }
+
+  if (!resp.ok) {
+    const errMsg =
+      parsed?.error?.message ||
+      parsed?.message ||
+      rawText.slice(0, 260) ||
+      `HTTP ${resp.status}`;
+    throw new Error(`${profile.name || model} 接口返回错误（${resp.status}）：${errMsg}`);
+  }
+
+  const dataList = Array.isArray(parsed?.data) ? parsed.data : [];
+  if (dataList.length === 0) {
+    throw new Error(`${profile.name || model} 未返回有效图片数据`);
+  }
+
+  mkdirSync(outputDir, { recursive: true });
+  const savedImages = [];
+  for (let idx = 0; idx < dataList.length; idx++) {
+    const item = dataList[idx];
+    let buffer = null;
+    let mimeType = "image/png";
+    if (item?.b64_json) {
+      buffer = Buffer.from(String(item.b64_json), "base64");
+    } else if (item?.url) {
+      onProgress?.(`正在下载第 ${idx + 1}/${dataList.length} 张成图…`);
+      const imgResp = await fetchImpl(String(item.url), { signal });
+      if (!imgResp.ok) {
+        throw new Error(`下载返回图片失败（HTTP ${imgResp.status}）`);
+      }
+      mimeType = String(imgResp.headers?.get?.("content-type") || "image/png").split(";")[0].trim().toLowerCase();
+      buffer = Buffer.from(await imgResp.arrayBuffer());
+    }
+    if (!buffer || !buffer.length) continue;
+    const ext = MIME_TO_EXT[mimeType] || ".png";
+    const fileName = `openai-${Date.now()}-${idx + 1}-${randomUUID().slice(0, 6)}${ext}`;
+    const localPath = join(outputDir, fileName);
+    writeFileSync(localPath, buffer);
+    savedImages.push({
+      local_path: localPath,
+      mime_type: mimeType,
+      revised_prompt: typeof item?.revised_prompt === "string" ? item.revised_prompt : undefined,
+    });
+  }
+
+  if (savedImages.length === 0) {
+    throw new Error(`${profile.name || model} 返回的图片内容均为空`);
+  }
+
+  return {
+    ok: true,
+    provider: "openai-compat",
+    model,
+    profileId: profile.id,
+    profileName: profile.name,
+    images: savedImages,
+  };
+}
+
+// ============================================================================
+// 6. ChatGPT 网页端生图通道（经 BrowserOS neo MCP 后台标签页）
+// ============================================================================
+
+export async function probeChatGptWeb({
+  serverUrl = DEFAULT_BROWSEROS_MCP_URL,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 3_000,
+} = {}) {
+  return await probeGeminiWeb({ serverUrl, fetchImpl, timeoutMs });
+}
+
+export function formatChatGptWebPrompt(prompt, aspect = "1:1", hasRefs = false) {
+  const clean = String(prompt || "").replace(/\r?\n+/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  const aspectHint = aspect && aspect !== "1:1" ? ` (aspect ratio ${aspect})` : "";
+  if (hasRefs) {
+    return `${clean}${aspectHint}`;
+  }
+  return `${clean}${aspectHint}`;
+}
+
+function buildChatGptStage1Code({ promptText, refPaths = [] }) {
+  const cfgJson = JSON.stringify({
+    promptText,
+    refPaths: Array.isArray(refPaths) ? refPaths.filter(Boolean).slice(0, 4) : [],
+    beginMark: RESULT_BEGIN,
+    endMark: RESULT_END,
+  });
+
+  const fn = (cfg) => {
+    const pack = (obj) => `${cfg.beginMark}${JSON.stringify(obj)}${cfg.endMark}`;
+    return (async () => {
+      let page = null;
+      try {
+        page = await browser.pages.newPage("https://chatgpt.com/images/");
+      } catch (err) {
+        return pack({ ok: false, reason: `打开 ChatGPT Images 页面失败：${err?.message || String(err)}` });
+      }
+      const pageId = page.id;
+
+      await page.wait({ selector: "#prompt-textarea, [contenteditable='true'], textarea", timeout: 18_000 }).catch(() => {});
+
+      const gate = await page.evaluateInPage(() => {
+        const href = String(location.href || "");
+        const text = String(document.body?.innerText || "").slice(0, 1200);
+        if (/auth\.openai\.com|\/auth\/login/i.test(href) || /Log in|Sign up|登录|注册/i.test(text.slice(0, 300))) {
+          const hasEditor = Boolean(document.querySelector("#prompt-textarea, [contenteditable='true']"));
+          if (!hasEditor) return { blocked: true, reason: "ChatGPT 网页端尚未登录，请先在 BrowserOS neo 中登录 chatgpt.com。" };
+        }
+        if (/Just a moment|Checking your browser|Verify you are human/i.test(text)) {
+          return { blocked: true, reason: "ChatGPT 网页端触发人机验证，请先在 BrowserOS neo 中手动通过一次验证。" };
+        }
+        const imgs = Array.from(document.querySelectorAll("img"))
+          .filter((img) => (img.naturalWidth || 0) >= 360 && (img.naturalHeight || 0) >= 360)
+          .map((img) => img.currentSrc || img.src || "");
+        return { blocked: false, baselineSrcs: imgs };
+      });
+
+      if (gate?.blocked) {
+        try { await page.close(); } catch {}
+        return pack({ ok: false, reason: gate.reason });
+      }
+
+      if (cfg.refPaths.length > 0) {
+        try {
+          const uploadCheck = await page.evaluateInPage(() => Boolean(document.querySelector("input[type='file']")));
+          if (uploadCheck) {
+            await page.upload("input[type='file']", cfg.refPaths);
+            await sleep(1800);
+          }
+        } catch {
+          // 忽略上传控件暂不可用时的非致命错误
+        }
+      }
+
+      const snap = await page.snapshot({ mode: "interactive" });
+      const snapText = typeof snap === "string" ? snap : JSON.stringify(snap || "");
+      const editorMatch =
+        snapText.match(/textbox[^\n]*?(?:与\s*ChatGPT\s*聊天|ChatGPT|Prompt|描述|图片)[^\n]*?\[ref=(e\d+)\]/i) ||
+        snapText.match(/textbox[^\n]*?\[ref=(e\d+)\]/i);
+
+      if (editorMatch) {
+        try {
+          await page.act({ kind: "click", ref: editorMatch[1] });
+          await page.act({ kind: "press", key: "Meta+a" });
+          await page.act({ kind: "press", key: "Backspace" });
+          await page.act({ kind: "type", text: cfg.promptText });
+        } catch {
+          await page.evaluateInPage((txt) => {
+            const el = document.querySelector("#prompt-textarea") || document.querySelector("[contenteditable='true']");
+            if (!el) return false;
+            el.focus();
+            document.execCommand("selectAll", false, null);
+            document.execCommand("insertText", false, txt);
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            return true;
+          }, cfg.promptText);
+        }
+      } else {
+        const filled = await page.evaluateInPage((txt) => {
+          const el = document.querySelector("#prompt-textarea") || document.querySelector("[contenteditable='true']");
+          if (!el) return false;
+          el.focus();
+          document.execCommand("selectAll", false, null);
+          document.execCommand("insertText", false, txt);
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+          return true;
+        }, cfg.promptText);
+        if (!filled) {
+          try { await page.close(); } catch {}
+          return pack({ ok: false, reason: "未找到 ChatGPT Images 输入框，请确认页面已登录。" });
+        }
+      }
+
+      await sleep(500);
+      const sentSnap = await page.snapshot({ mode: "interactive" });
+      const sentText = typeof sentSnap === "string" ? sentSnap : JSON.stringify(sentSnap || "");
+      const sendMatch =
+        sentText.match(/button\s+"(?:发送提示|发送|Send prompt|Send|Create image|生成)"[^\n]*?\[ref=(e\d+)\]/i) ||
+        sentText.match(/button[^\n]*?(?:发送|Send)[^\n]*?\[ref=(e\d+)\]/i);
+
+      if (sendMatch) {
+        await page.act({ kind: "click", ref: sendMatch[1] });
+      } else {
+        await page.act({ kind: "press", key: "Enter" });
+      }
+
+      return pack({
+        ok: true,
+        pageId,
+        baselineSrcs: Array.isArray(gate?.baselineSrcs) ? gate.baselineSrcs : [],
+      });
+    })();
+  };
+
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+function buildChatGptStage2PollCode({ pageId, baselineSrcs = [], maxPollMs = 28_000 }) {
+  const cfgJson = JSON.stringify({
+    pageId,
+    baselineSrcs,
+    maxPollMs,
+    beginMark: RESULT_BEGIN,
+    endMark: RESULT_END,
+  });
+
+  const fn = (cfg) => {
+    const pack = (obj) => `${cfg.beginMark}${JSON.stringify(obj)}${cfg.endMark}`;
+    return (async () => {
+      const list = await browser.pages.list();
+      const target = (Array.isArray(list) ? list : []).find((p) => String(p.id) === String(cfg.pageId));
+      if (!target) return pack({ ok: false, blocked: true, reason: "ChatGPT 后台标签页已关闭" });
+
+      const deadline = Date.now() + cfg.maxPollMs;
+      while (Date.now() < deadline) {
+        const probe = await target.evaluateInPage((baseSrcs) => {
+          const baseSet = new Set(Array.isArray(baseSrcs) ? baseSrcs : []);
+          const bodyText = String(document.body?.innerText || "");
+          if (/Just a moment|Verify you are human/i.test(bodyText.slice(0, 600))) {
+            return { blocked: true, reason: "ChatGPT 触发人机验证，请手动处理。" };
+          }
+          const isCreating = /正在创建图片|Creating image|Getting started/i.test(bodyText.slice(-800));
+          const createdMark = /已生成图片|Image created/i.test(bodyText.slice(-1200));
+          const candidates = Array.from(document.querySelectorAll("img")).filter((img) => {
+            const src = img.currentSrc || img.src || "";
+            if (!src || baseSet.has(src)) return false;
+            if (/avatar|profile|icon|logo/i.test(src)) return false;
+            return (img.naturalWidth || 0) >= 380 && (img.naturalHeight || 0) >= 380 && img.complete;
+          });
+          if (candidates.length > 0 && (createdMark || !isCreating)) {
+            const last = candidates[candidates.length - 1];
+            return {
+              ready: true,
+              src: last.currentSrc || last.src || "",
+              width: last.naturalWidth || 0,
+              height: last.naturalHeight || 0,
+            };
+          }
+          return { ready: false };
+        }, cfg.baselineSrcs);
+
+        if (probe?.blocked) return pack({ ok: false, blocked: true, reason: probe.reason });
+        if (probe?.ready) return pack({ ok: true, ready: true, ...probe });
+        await sleep(3000);
+      }
+      return pack({ ok: true, ready: false });
+    })();
+  };
+
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+function buildChatGptStage3ExtractCode({ pageId, targetSrc = "" }) {
+  const cfgJson = JSON.stringify({
+    pageId,
+    targetSrc,
+    beginMark: RESULT_BEGIN,
+    endMark: RESULT_END,
+  });
+
+  const fn = (cfg) => {
+    const pack = (obj) => `${cfg.beginMark}${JSON.stringify(obj)}${cfg.endMark}`;
+    return (async () => {
+      const list = await browser.pages.list();
+      const target = (Array.isArray(list) ? list : []).find((p) => String(p.id) === String(cfg.pageId));
+      if (!target) return pack({ ok: false, reason: "ChatGPT 后台标签页已关闭" });
+
+      const extracted = await target.evaluateInPage(async (wantedSrc) => {
+        const imgs = Array.from(document.querySelectorAll("img")).filter(
+          (img) => (img.naturalWidth || 0) >= 380 && (img.naturalHeight || 0) >= 380 && img.complete,
+        );
+        const img = imgs.find((i) => (i.currentSrc || i.src) === wantedSrc) || imgs[imgs.length - 1];
+        if (!img) return { ok: false, reason: "页面上未找到生成的成品大图" };
+        const src = img.currentSrc || img.src || "";
+        try {
+          const resp = await fetch(src, { credentials: "include" });
+          if (resp.ok) {
+            const blob = await resp.blob();
+            const dataUrl = await new Promise((resolveUrl, rejectUrl) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolveUrl(String(reader.result || ""));
+              reader.onerror = () => rejectUrl(new Error("读取图片流失败"));
+              reader.readAsDataURL(blob);
+            });
+            const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+            if (m) {
+              return {
+                ok: true,
+                mimeType: m[1],
+                dataBase64: m[2],
+                width: img.naturalWidth || 0,
+                height: img.naturalHeight || 0,
+              };
+            }
+          }
+        } catch {
+          // 回退到 Canvas 导出
+        }
+        try {
+          const canvas = document.createElement("canvas");
+          canvas.width = img.naturalWidth;
+          canvas.height = img.naturalHeight;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0);
+          const dataUrl = canvas.toDataURL("image/png");
+          const m = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+          if (m) {
+            return {
+              ok: true,
+              mimeType: m[1],
+              dataBase64: m[2],
+              width: img.naturalWidth || 0,
+              height: img.naturalHeight || 0,
+            };
+          }
+        } catch (err) {
+          return { ok: false, reason: `提取图像失败：${err?.message || String(err)}` };
+        }
+        return { ok: false, reason: "无法读取生成的图片字节" };
+      }, cfg.targetSrc);
+
+      return pack(extracted || { ok: false, reason: "提取返回空值" });
+    })();
+  };
+
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+export async function runChatGptWebImageGeneration({
+  prompt = "",
+  aspect = "1:1",
+  refPaths = [],
+  outputDir,
+  serverUrl = DEFAULT_BROWSEROS_MCP_URL,
+  fetchImpl = globalThis.fetch,
+  mcpClient = null,
+  signal,
+  onProgress,
+} = {}) {
+  const cleanPrompt = formatChatGptWebPrompt(prompt, aspect, Array.isArray(refPaths) && refPaths.length > 0);
+  if (!cleanPrompt) throw new Error("ChatGPT 网页端生图提示词不能为空");
+  if (!outputDir) throw new Error("ChatGPT 网页端生图缺少 outputDir 参数");
+
+  const client = mcpClient || new BrowserOsMcpClient({ serverUrl, fetchImpl });
+  let pageId = "";
+
+  try {
+    onProgress?.("正在连接 BrowserOS neo 打开 ChatGPT Images 后台标签页…");
+    const stage1 = await client.runScript(buildChatGptStage1Code({ promptText: cleanPrompt, refPaths }), {
+      timeout: 45_000,
+      signal,
+    });
+    if (!stage1?.ok || !stage1?.pageId) {
+      throw new Error(stage1?.reason || "ChatGPT 网页端提交生图请求失败");
+    }
+    pageId = stage1.pageId;
+    onProgress?.("已在 ChatGPT 网页端发送提示词，正在等待生成图像…");
+
+    let readyInfo = null;
+    for (let round = 1; round <= 5; round++) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+      onProgress?.(`ChatGPT 网页端生成中（第 ${round}/5 轮检查）…`);
+      const poll = await client.runScript(
+        buildChatGptStage2PollCode({
+          pageId,
+          baselineSrcs: stage1.baselineSrcs || [],
+          maxPollMs: 28_000,
+        }),
+        { timeout: 35_000, signal },
+      );
+      if (poll?.blocked || poll?.ok === false) {
+        throw new Error(poll?.reason || "ChatGPT 网页端生图被中断");
+      }
+      if (poll?.ready) {
+        readyInfo = poll;
+        break;
+      }
+    }
+
+    if (!readyInfo) {
+      throw new Error("ChatGPT 网页端生图等待超时（约 2.5 分钟未返回成品大图），请稍后重试。");
+    }
+
+    onProgress?.("ChatGPT 网页端已出图，正在抓回原图并落盘…");
+    const extracted = await client.runScript(
+      buildChatGptStage3ExtractCode({ pageId, targetSrc: readyInfo.src || "" }),
+      {
+        timeout: 40_000,
+        maxChars: 8_000_000,
+        signal,
+      },
+    );
+    if (!extracted?.ok || !extracted?.dataBase64) {
+      throw new Error(extracted?.reason || "未能从 ChatGPT 网页端提取生成图像");
+    }
+
+    const buffer = Buffer.from(String(extracted.dataBase64), "base64");
+    if (!buffer.length) {
+      throw new Error("ChatGPT 网页端返回的图片内容为空");
+    }
+    mkdirSync(outputDir, { recursive: true });
+    const mimeType = String(extracted.mimeType || "image/png").toLowerCase();
+    const ext = MIME_TO_EXT[mimeType] || ".png";
+    const fileName = `chatgpt-web-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
+    const localPath = join(outputDir, fileName);
+    writeFileSync(localPath, buffer);
+
+    return {
+      ok: true,
+      provider: "chatgpt-web",
+      model: "chatgpt-images-web",
+      images: [
+        {
+          local_path: localPath,
+          width: Number(extracted.width) || 0,
+          height: Number(extracted.height) || 0,
+          mime_type: mimeType,
+        },
+      ],
+    };
+  } finally {
+    if (pageId) {
+      try {
+        await client.runScript(buildGeminiClosePageCode(pageId), { timeout: 10_000 });
+      } catch {
+        // 忽略关闭标签页时的次要错误
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 7. 智能接力路由器（executeWithProviderRouter）
 // ============================================================================
 
 export async function executeWithProviderRouter({
@@ -1289,7 +2025,10 @@ export async function executeWithProviderRouter({
   usageTracker,
   execGflow,
   execGeminiWeb,
+  execChatGptWeb,
+  execOpenAiCompat,
   execLocalAi,
+  allowOpenAiFallback = false,
   allowLocalAiFallback = false,
   onProgress,
 } = {}) {
@@ -1323,6 +2062,26 @@ export async function executeWithProviderRouter({
     });
   }
 
+  if (requested === "chatgpt-web") {
+    const res = await execChatGptWeb();
+    return recordSuccess("chatgpt-web", {
+      ...res,
+      provider: "chatgpt-web",
+      fallbackFrom: "",
+      fallbackReason: "",
+    });
+  }
+
+  if (requested === "openai-compat") {
+    const res = await execOpenAiCompat();
+    return recordSuccess("openai-compat", {
+      ...res,
+      provider: "openai-compat",
+      fallbackFrom: "",
+      fallbackReason: "",
+    });
+  }
+
   if (requested === "localai") {
     const res = await execLocalAi();
     return recordSuccess("localai", {
@@ -1349,10 +2108,10 @@ export async function executeWithProviderRouter({
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (!isQuotaExhaustedError(errMsg)) {
+      if (!isQuotaExhaustedError(errMsg) && !/ENOENT|not found|未安装/i.test(errMsg)) {
         throw err;
       }
-      fallbackReason = `GFlow 触发限流/配额耗尽（${errMsg.slice(0, 80)}），已自动接力至 Gemini 网页端`;
+      fallbackReason = `GFlow 不可用或配额耗尽（${errMsg.slice(0, 80)}），已自动接力至 Gemini 网页端`;
       onProgress?.(`⚡ ${fallbackReason}`);
     }
   } else {
@@ -1371,6 +2130,17 @@ export async function executeWithProviderRouter({
     });
   } catch (webErr) {
     const webMsg = webErr instanceof Error ? webErr.message : String(webErr);
+    if (allowOpenAiFallback && typeof execOpenAiCompat === "function") {
+      const apiReason = `${fallbackReason}；Gemini 网页端暂不可用，已自动兜底至 OpenAI 兼容接口`;
+      onProgress?.(`⚡ ${apiReason}`);
+      const apiRes = await execOpenAiCompat();
+      return recordSuccess("openai-compat", {
+        ...apiRes,
+        provider: "openai-compat",
+        fallbackFrom: "gflow",
+        fallbackReason: apiReason,
+      });
+    }
     if (allowLocalAiFallback && typeof execLocalAi === "function") {
       const localReason = `${fallbackReason}；Gemini 网页端暂不可用，已自动兜底至本地 LocalAI`;
       onProgress?.(`⚡ ${localReason}`);
@@ -1383,7 +2153,7 @@ export async function executeWithProviderRouter({
       });
     }
     throw new Error(
-      `智能接力失败：${fallbackReason}，但 Gemini 网页端执行失败（${webMsg}）。请确认 BrowserOS neo 已打开并登录 Gemini，或手动切换至「本地 LocalAI」通道。`,
+      `智能接力失败：${fallbackReason}，但 Gemini 网页端执行失败（${webMsg}）。请确认 BrowserOS neo 已打开，或在右上角「通道配置」填入 OpenAI 兼容 API Key 后切换通道。`,
     );
   }
 }

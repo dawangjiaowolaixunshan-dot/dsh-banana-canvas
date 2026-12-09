@@ -19,21 +19,26 @@ import {
   DEFAULT_BROWSEROS_MCP_URL,
   DEFAULT_GFLOW_DAILY_LIMIT,
   DEFAULT_LOCALAI_BROKER_PATH,
+  ProviderConfigStore,
   UsageTracker,
   executeWithProviderRouter,
   isQuotaExhaustedError,
   normalizeLocalAiPreset,
   normalizeProvider,
+  probeChatGptWeb,
   probeGeminiWeb,
   probeLocalAi,
+  probeOpenAiCompat,
+  runChatGptWebImageGeneration,
   runGeminiWebImageGeneration,
   runLocalAiImageGeneration,
+  runOpenAiCompatImageGeneration,
 } from "./providers.js";
 
 export const name = "dsh-banana-canvas";
 export const inject = ["commands"];
 
-export const DEFAULT_GFLOW_BIN = process.env.DSH_BANANA_GFLOW_BIN || "/Users/leidai/.local/bin/gflow";
+export const DEFAULT_GFLOW_BIN = process.env.DSH_BANANA_GFLOW_BIN || join(homedir(), ".local", "bin", "gflow");
 export const DEFAULT_PROJECT_ID = "395f0fb0-0109-4e07-9d58-7fa40c07099d";
 export const DEFAULT_BASE_DIR = join(homedir(), ".dsh", "banana-canvas");
 export const DEFAULT_GFLOW_DOWNLOAD_DIR = join(homedir(), "Downloads", "gflow-cli");
@@ -617,9 +622,12 @@ export function createBananaCanvasRuntime({
   allowedRoots = [],
   execGflow = null,
   execGeminiWeb = null,
+  execChatGptWeb = null,
+  execOpenAiCompat = null,
   execLocalAi = null,
   probeProviders = null,
   usageTracker: externalUsageTracker = null,
+  providerConfigStore: externalConfigStore = null,
 } = {}) {
   const sessionsRoot = join(baseDir, "sessions");
   const writeQueues = new Map();
@@ -629,6 +637,7 @@ export function createBananaCanvasRuntime({
   const registeredPaths = new Set();
   const usageTracker =
     externalUsageTracker || new UsageTracker({ baseDir, gflowDailyLimit });
+  const providerConfigStore = externalConfigStore || new ProviderConfigStore(baseDir);
 
   function ensureSessionDirs(sessionId) {
     const safeId = sanitizeSessionId(sessionId);
@@ -843,19 +852,26 @@ export function createBananaCanvasRuntime({
   async function checkHealth() {
     const usage = usageTracker.getTodayUsage();
     const gflowInfo = await checkGflowBinary();
+    const providerConfig = providerConfigStore.getPublicConfig();
+    const effectiveMcpUrl = providerConfig.browserOsMcpUrl || browserOsMcpUrl;
 
     let geminiWebProbe;
+    let chatgptWebProbe;
     let localAiProbe;
     if (typeof probeProviders === "function") {
       const custom = (await probeProviders()) || {};
-      geminiWebProbe = custom.geminiWeb || { ok: false, url: browserOsMcpUrl, latencyMs: 0 };
+      geminiWebProbe = custom.geminiWeb || { ok: false, url: effectiveMcpUrl, latencyMs: 0 };
+      chatgptWebProbe = custom.chatgptWeb || geminiWebProbe;
       localAiProbe = custom.localai || { ok: false, presets: [] };
     } else {
       [geminiWebProbe, localAiProbe] = await Promise.all([
-        probeGeminiWeb({ serverUrl: browserOsMcpUrl, timeoutMs: 3_000 }),
+        probeGeminiWeb({ serverUrl: effectiveMcpUrl, timeoutMs: 3_000 }),
         probeLocalAi({ brokerPath: localAiBrokerPath, execFileFn, timeoutMs: 5_000 }),
       ]);
+      chatgptWebProbe = geminiWebProbe;
     }
+
+    const openaiProbe = probeOpenAiCompat(providerConfigStore);
 
     const providers = {
       gflow: {
@@ -867,10 +883,21 @@ export function createBananaCanvasRuntime({
       },
       geminiWeb: {
         ok: Boolean(geminiWebProbe?.ok),
-        url: geminiWebProbe?.url || browserOsMcpUrl,
+        url: geminiWebProbe?.url || effectiveMcpUrl,
         latencyMs: Number(geminiWebProbe?.latencyMs) || 0,
         dailyCount: usage["gemini-web"],
         error: geminiWebProbe?.error,
+      },
+      chatgptWeb: {
+        ok: Boolean(chatgptWebProbe?.ok),
+        url: chatgptWebProbe?.url || effectiveMcpUrl,
+        latencyMs: Number(chatgptWebProbe?.latencyMs) || 0,
+        dailyCount: usage["chatgpt-web"] || 0,
+        error: chatgptWebProbe?.error,
+      },
+      openaiCompat: {
+        ...openaiProbe,
+        dailyCount: usage["openai-compat"] || 0,
       },
       localai: {
         ok: Boolean(localAiProbe?.ok),
@@ -881,7 +908,13 @@ export function createBananaCanvasRuntime({
     };
 
     return {
-      ok: Boolean(gflowInfo.ok || providers.geminiWeb.ok || providers.localai.ok),
+      ok: Boolean(
+        gflowInfo.ok ||
+          providers.geminiWeb.ok ||
+          providers.chatgptWeb.ok ||
+          providers.openaiCompat.ok ||
+          providers.localai.ok,
+      ),
       gflowPath: gflowInfo.gflowPath,
       gflowInstalled: gflowInfo.gflowInstalled,
       version: gflowInfo.version,
@@ -889,6 +922,7 @@ export function createBananaCanvasRuntime({
       aspects: SUPPORTED_ASPECTS,
       defaultProjectId,
       providers,
+      providerConfig,
       usage,
       error: gflowInfo.error,
     };
@@ -905,6 +939,7 @@ export function createBananaCanvasRuntime({
       requestedProvider: job.requestedProvider || "auto",
       provider: job.provider || "gflow",
       localaiPreset: job.localaiPreset || "qwen21",
+      openaiProfileId: job.openaiProfileId || "",
       fallbackFrom: job.fallbackFrom || "",
       fallbackReason: job.fallbackReason || "",
       prompt: job.prompt,
@@ -998,6 +1033,7 @@ export function createBananaCanvasRuntime({
     }
 
     const localaiPreset = normalizeLocalAiPreset(payload.localaiPreset || "qwen21", refs.length > 0);
+    const openaiProfileId = String(payload.openaiProfileId || "").trim();
     const { assetsDir } = ensureSessionDirs(sessionId);
     const args = buildGflowArgs({
       mode: effectiveMode,
@@ -1021,6 +1057,7 @@ export function createBananaCanvasRuntime({
       requestedProvider,
       provider: requestedProvider === "auto" ? "gflow" : requestedProvider,
       localaiPreset,
+      openaiProfileId,
       fallbackFrom: "",
       fallbackReason: "",
       prompt: rawPrompt || finalPrompt.slice(0, 120),
@@ -1339,6 +1376,7 @@ export function createBananaCanvasRuntime({
         },
         execGeminiWeb: async () => {
           job.provider = "gemini-web";
+          const effectiveMcpUrl = providerConfigStore.loadRaw().browserOsMcpUrl || browserOsMcpUrl;
           if (typeof execGeminiWeb === "function") {
             return await execGeminiWeb({
               job,
@@ -1355,11 +1393,63 @@ export function createBananaCanvasRuntime({
             aspect: job.aspect,
             refPaths: refs,
             outputDir: assetsDir,
-            serverUrl: browserOsMcpUrl,
+            serverUrl: effectiveMcpUrl,
             signal: controller.signal,
             onProgress,
           });
         },
+        execChatGptWeb: async () => {
+          job.provider = "chatgpt-web";
+          const effectiveMcpUrl = providerConfigStore.loadRaw().browserOsMcpUrl || browserOsMcpUrl;
+          if (typeof execChatGptWeb === "function") {
+            return await execChatGptWeb({
+              job,
+              prompt: job.finalPrompt,
+              aspect: job.aspect,
+              refPaths: refs,
+              outputDir: assetsDir,
+              signal: controller.signal,
+              onProgress,
+            });
+          }
+          return await runChatGptWebImageGeneration({
+            prompt: job.finalPrompt,
+            aspect: job.aspect,
+            refPaths: refs,
+            outputDir: assetsDir,
+            serverUrl: effectiveMcpUrl,
+            signal: controller.signal,
+            onProgress,
+          });
+        },
+        execOpenAiCompat: async () => {
+          job.provider = "openai-compat";
+          const profile = providerConfigStore.getActiveOpenAiProfile(job.openaiProfileId);
+          if (typeof execOpenAiCompat === "function") {
+            return await execOpenAiCompat({
+              job,
+              prompt: job.finalPrompt,
+              aspect: job.aspect,
+              count: job.count,
+              refPaths: refs,
+              profile,
+              outputDir: assetsDir,
+              signal: controller.signal,
+              onProgress,
+            });
+          }
+          return await runOpenAiCompatImageGeneration({
+            prompt: job.finalPrompt,
+            aspect: job.aspect,
+            count: job.count,
+            refPaths: refs,
+            profile,
+            outputDir: assetsDir,
+            signal: controller.signal,
+            onProgress,
+          });
+        },
+        allowOpenAiFallback: Boolean(providerConfigStore.getActiveOpenAiProfile(job.openaiProfileId)?.apiKey),
         execLocalAi: async () => {
           job.provider = "localai";
           if (typeof execLocalAi === "function") {
@@ -1716,9 +1806,32 @@ export function createBananaCanvasRuntime({
     }
   }
 
+  async function handleProvidersConfig(req, res) {
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    const method = (req.method || "GET").toUpperCase();
+    if (method === "GET") {
+      return sendJson(res, 200, { ok: true, config: providerConfigStore.getPublicConfig() });
+    }
+    if (method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        const saved = providerConfigStore.save(body || {});
+        return sendJson(res, 200, { ok: true, config: saved });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    return sendJson(res, 405, { ok: false, error: "仅支持 GET 或 POST 请求" });
+  }
+
   function getRoutes() {
     return [
       { kind: "exact", path: "/plugins/banana-canvas/health", handler: (req, res) => void handleHealth(req, res) },
+      {
+        kind: "exact",
+        path: "/plugins/banana-canvas/providers-config",
+        handler: (req, res) => void handleProvidersConfig(req, res),
+      },
       { kind: "exact", path: "/plugins/banana-canvas/state", handler: (req, res) => void handleState(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/upload", handler: (req, res) => void handleUpload(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/file", handler: (req, res) => void handleFile(req, res) },
@@ -1754,6 +1867,7 @@ export function createBananaCanvasRuntime({
   return {
     baseDir,
     usageTracker,
+    providerConfigStore,
     loadSessionState,
     enqueueSessionWrite,
     saveDataUrlToAssets,

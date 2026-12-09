@@ -164,8 +164,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="检查或重新应用 gflow-cli 的 Nano Banana 3 补丁")
     parser.add_argument(
         "--gflow-bin",
-        default="/Users/leidai/.local/bin/gflow",
-        help="gflow 可执行文件路径（默认：/Users/leidai/.local/bin/gflow）",
+        default=os.path.expanduser("~/.local/bin/gflow"),
+        help="gflow 可执行文件路径（默认：~/.local/bin/gflow）",
     )
     parser.add_argument(
         "--apply",

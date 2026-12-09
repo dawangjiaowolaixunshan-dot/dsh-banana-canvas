@@ -1,7 +1,16 @@
 {
   "name": "dsh-banana-canvas",
-  "version": "1.0.0",
-  "description": "DeepSeek Harness 旗舰级无限画布插件：内置本机 Nano Banana 3 生图、编号圈选局部改图、血缘连线、卷帘滑块对比与 2K/4K 超清放大。",
+  "version": "1.1.0",
+  "description": "DeepSeek Harness 多引擎无限画布插件：支持 Nano Banana 3 / Gemini 网页 / ChatGPT 网页 / OpenAI 兼容接口（GPT Image、豆包、FLUX 等）/ 本地 LocalAI 五通道自由切换，内置编号圈选局部改图、血缘连线与卷帘对比。",
+  "author": "dawangjiaowolaixunshan-dot",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dawangjiaowolaixunshan-dot/dsh-banana-canvas.git"
+  },
+  "homepage": "https://github.com/dawangjiaowolaixunshan-dot/dsh-banana-canvas#readme",
+  "bugs": {
+    "url": "https://github.com/dawangjiaowolaixunshan-dot/dsh-banana-canvas/issues"
+  },
   "type": "module",
   "license": "MIT",
   "icon": "./assets/icon.svg",

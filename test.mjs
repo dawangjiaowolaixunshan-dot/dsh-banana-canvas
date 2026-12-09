@@ -16,12 +16,15 @@ import {
 } from "./index.js";
 import {
   BrowserOsMcpClient,
+  ProviderConfigStore,
   UsageTracker,
   buildLocalAiImageArgs,
   executeWithProviderRouter,
   isQuotaExhaustedError,
   parseMcpResponseBody,
+  runChatGptWebImageGeneration,
   runLocalAiImageGeneration,
+  runOpenAiCompatImageGeneration,
 } from "./providers.js";
 
 // 合法的 1x1 透明 PNG
@@ -518,9 +521,11 @@ test("client.js 语法有效并通过 window.__ModuleLoader__.load 正确导出"
   assert.equal(typeof mod.apply, "function");
   assert.equal(typeof mod.buildBezierPath, "function");
   assert.equal(mod.QUICK_RECIPES, undefined, "已移除多余的 QUICK_RECIPES 预设标签");
-  assert.equal(Array.from(mod.PROVIDER_OPTIONS).length, 4);
+  assert.equal(Array.from(mod.PROVIDER_OPTIONS).length, 6);
   assert.equal(mod.formatProviderBadge("gflow", "nano3"), "Banana 3 · GFlow");
   assert.equal(mod.formatProviderBadge("gemini-web", "nano-banana-web"), "🌐 Gemini 网页");
+  assert.equal(mod.formatProviderBadge("chatgpt-web", "chatgpt-images-web"), "💬 ChatGPT 网页");
+  assert.equal(mod.formatProviderBadge("openai-compat", "gpt-image-1"), "🔌 gpt-image-1");
   assert.equal(mod.formatProviderBadge("localai", "qwen21"), "🖥️ 本地 Qwen2.1");
   assert.equal(mod.formatProviderBadge("localai", "noctq-edit"), "🖥️ 本地 NoctQ V4");
 
@@ -1096,6 +1101,184 @@ test("端到端 HTTP 路由：health 多通道状态与 generate 自动接力落
     assert.equal(st.nodes[0].provider, "gemini-web");
     assert.equal(st.nodes[0].fallbackFrom, "gflow");
     assert.equal(rt.usageTracker.getTodayUsage()["gemini-web"], 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("ProviderConfigStore 支持多预设持久化、密钥掩码保护与留空沿用", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-cfg-"));
+  try {
+    const store = new ProviderConfigStore(tmp);
+    const initial = store.getPublicConfig();
+    assert.ok(initial.openaiProfiles.length >= 3);
+    assert.equal(initial.openaiProfiles[0].id, "openai-gpt-image");
+
+    // 写入明文密钥后，公开读取仅返回掩码
+    const saved = store.save({
+      activeOpenAiProfileId: "openai-gpt-image",
+      openaiProfiles: [
+        {
+          id: "openai-gpt-image",
+          name: "OpenAI 官方",
+          baseUrl: "https://api.openai.com/v1/",
+          model: "gpt-image-1",
+          apiKey: "sk-test-1234567890abcd",
+          supportsEdit: true,
+        },
+      ],
+    });
+    assert.equal(saved.openaiProfiles[0].hasApiKey, true);
+    assert.equal(saved.openaiProfiles[0].apiKeyMasked, "sk-t***abcd");
+    assert.equal(saved.openaiProfiles[0].apiKey, undefined);
+
+    // 再次保存时留空 apiKey，必须自动保留原密钥
+    store.save({
+      openaiProfiles: [
+        {
+          id: "openai-gpt-image",
+          name: "OpenAI 官方新版",
+          baseUrl: "https://api.openai.com/v1",
+          model: "gpt-image-1.5",
+          apiKey: "",
+          supportsEdit: true,
+        },
+      ],
+    });
+    const raw = store.getActiveOpenAiProfile("openai-gpt-image");
+    assert.equal(raw.apiKey, "sk-test-1234567890abcd");
+    assert.equal(raw.model, "gpt-image-1.5");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runOpenAiCompatImageGeneration 支持文生图(b64_json)与参考图改图(FormData + url下载)", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-oai-"));
+  const outDir = join(tmp, "out");
+  const refImg = join(tmp, "ref.png");
+  writeFileSync(refImg, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+  try {
+    // 1. 文生图走 /images/generations，解析 b64_json
+    const calls = [];
+    const t2iRes = await runOpenAiCompatImageGeneration({
+      prompt: "赛博朋克雨夜茶馆",
+      aspect: "16:9",
+      count: 1,
+      profile: {
+        id: "openai-gpt-image",
+        name: "OpenAI GPT Image",
+        baseUrl: "https://api.example.test/v1",
+        model: "gpt-image-1",
+        apiKey: "sk-demo-key",
+        supportsEdit: true,
+      },
+      outputDir: outDir,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ data: [{ b64_json: TINY_PNG_BASE64 }] }),
+        };
+      },
+    });
+    assert.equal(t2iRes.ok, true);
+    assert.equal(t2iRes.provider, "openai-compat");
+    assert.equal(t2iRes.images.length, 1);
+    assert.equal(existsSync(t2iRes.images[0].local_path), true);
+    assert.equal(calls[0].url, "https://api.example.test/v1/images/generations");
+
+    // 2. 带参考图走 /images/edits，解析 url 并下载落盘
+    const editCalls = [];
+    const editRes = await runOpenAiCompatImageGeneration({
+      prompt: "把背景换成雪山",
+      aspect: "1:1",
+      count: 1,
+      refPaths: [refImg],
+      profile: {
+        id: "openai-gpt-image",
+        name: "OpenAI GPT Image",
+        baseUrl: "https://api.example.test/v1",
+        model: "gpt-image-1",
+        apiKey: "sk-demo-key",
+        supportsEdit: true,
+      },
+      outputDir: outDir,
+      fetchImpl: async (url, init) => {
+        editCalls.push({ url, init });
+        if (String(url).endsWith("/images/edits")) {
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ data: [{ url: "https://cdn.example.test/out.png" }] }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "image/png" },
+          arrayBuffer: async () => Buffer.from(TINY_PNG_BASE64, "base64"),
+        };
+      },
+    });
+    assert.equal(editRes.ok, true);
+    assert.equal(editCalls[0].url, "https://api.example.test/v1/images/edits");
+    assert.equal(existsSync(editRes.images[0].local_path), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("runChatGptWebImageGeneration 三阶段落盘与 /providers-config 路由验收", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-cgpt-"));
+  const outDir = join(tmp, "out");
+  try {
+    let stage = 0;
+    const fakeMcp = {
+      async runScript() {
+        stage += 1;
+        if (stage === 1) return { ok: true, pageId: "pg-99", baselineSrcs: [] };
+        if (stage === 2) return { ok: true, ready: true, src: "https://chatgpt.com/img/1.png", width: 1024, height: 1024 };
+        if (stage === 3) return { ok: true, mimeType: "image/png", dataBase64: TINY_PNG_BASE64, width: 1024, height: 1024 };
+        return { ok: true };
+      },
+    };
+    const res = await runChatGptWebImageGeneration({
+      prompt: "水彩风格的杭州西湖断桥",
+      aspect: "16:9",
+      outputDir: outDir,
+      mcpClient: fakeMcp,
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.provider, "chatgpt-web");
+    assert.equal(existsSync(res.images[0].local_path), true);
+
+    // HTTP 路由校验：providers-config 读写
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+    const route = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/providers-config");
+    assert.ok(route, "应注册 /plugins/banana-canvas/providers-config 路由");
+    const { res: postRes, done: postDone } = makeMockRes();
+    route.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/providers-config", {
+        activeOpenAiProfileId: "openai-gpt-image",
+        openaiProfiles: [
+          {
+            id: "openai-gpt-image",
+            name: "GPT Image 1",
+            baseUrl: "https://api.openai.com/v1",
+            model: "gpt-image-1",
+            apiKey: "sk-live-abcdef1234",
+            supportsEdit: true,
+          },
+        ],
+      }),
+      postRes,
+    );
+    const postOut = await postDone;
+    assert.equal(postOut.status, 200);
+    assert.equal(postOut.json().config.openaiProfiles[0].hasApiKey, true);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
