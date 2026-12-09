@@ -1,0 +1,64 @@
+{
+  "name": "dsh-banana-canvas",
+  "version": "1.0.0",
+  "description": "DeepSeek Harness 旗舰级无限画布插件：内置本机 Nano Banana 3 生图、编号圈选局部改图、血缘连线、卷帘滑块对比与 2K/4K 超清放大。",
+  "type": "module",
+  "license": "MIT",
+  "icon": "./assets/icon.svg",
+  "main": "./index.js",
+  "exports": {
+    ".": {
+      "import": "./index.js",
+      "default": "./index.js"
+    },
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./icon": "./assets/icon.svg",
+    "./icon.svg": "./assets/icon.svg"
+  },
+  "files": [
+    "index.js",
+    "providers.js",
+    "client.js",
+    "cordis.patch.yml",
+    "assets/icon.svg",
+    "scripts/apply-gflow-nano3-patch.py",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "slots"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "test": "node --test ./test.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "react": "^18.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "canvas",
+    "nano-banana",
+    "image-generation",
+    "gflow"
+  ]
+}

@@ -1,0 +1,1904 @@
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_BROWSEROS_MCP_URL,
+  DEFAULT_GFLOW_DAILY_LIMIT,
+  DEFAULT_LOCALAI_BROKER_PATH,
+  UsageTracker,
+  executeWithProviderRouter,
+  isQuotaExhaustedError,
+  normalizeLocalAiPreset,
+  normalizeProvider,
+  probeGeminiWeb,
+  probeLocalAi,
+  runGeminiWebImageGeneration,
+  runLocalAiImageGeneration,
+} from "./providers.js";
+
+export const name = "dsh-banana-canvas";
+export const inject = ["commands"];
+
+export const DEFAULT_GFLOW_BIN = process.env.DSH_BANANA_GFLOW_BIN || "/Users/leidai/.local/bin/gflow";
+export const DEFAULT_PROJECT_ID = "395f0fb0-0109-4e07-9d58-7fa40c07099d";
+export const DEFAULT_BASE_DIR = join(homedir(), ".dsh", "banana-canvas");
+export const DEFAULT_GFLOW_DOWNLOAD_DIR = join(homedir(), "Downloads", "gflow-cli");
+
+export const SUPPORTED_MODELS = [
+  {
+    id: "nano3",
+    label: "Banana 3 (原生 2K)",
+    shortLabel: "Banana 3",
+    maxRefs: 14,
+    supportsThinking: true,
+    default: true,
+  },
+  {
+    id: "nano2.1",
+    label: "Banana 2.1",
+    shortLabel: "Banana 2.1",
+    maxRefs: 10,
+    supportsThinking: false,
+  },
+  {
+    id: "nano-pro",
+    label: "Banana Pro",
+    shortLabel: "Banana Pro",
+    maxRefs: 10,
+    supportsThinking: false,
+  },
+  {
+    id: "nano2-lite",
+    label: "Banana 2 Lite",
+    shortLabel: "Banana 2 Lite",
+    maxRefs: 3,
+    supportsThinking: false,
+  },
+];
+
+export const SUPPORTED_ASPECTS = ["1:1", "16:9", "9:16", "4:3", "3:4"];
+export const SUPPORTED_THINKING_LEVELS = ["", "low", "medium", "high"];
+
+const IMAGE_MIME_BY_EXT = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+  ".avif": "image/avif",
+};
+
+const EXT_BY_MIME = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/bmp": ".bmp",
+  "image/avif": ".avif",
+};
+
+const CIRCLED_NUMBERS = [
+  "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+  "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
+];
+
+const MAX_JSON_BODY_BYTES = 48 * 1024 * 1024; // 48 MiB（允许高清标注引导图与上传图）
+const MAX_LOG_LINES = 60;
+
+export function formatCircledNumber(index) {
+  if (index >= 1 && index <= CIRCLED_NUMBERS.length) return CIRCLED_NUMBERS[index - 1];
+  return `(${index})`;
+}
+
+export function sanitizeSessionId(raw) {
+  const s = String(raw || "default").trim();
+  if (!s) return "default";
+  const cleaned = s.replace(/[^a-zA-Z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 96);
+  return cleaned || "default";
+}
+
+export function normalizeModelAlias(raw) {
+  const s = String(raw || "nano3").trim().toLowerCase();
+  const map = {
+    nano3: "nano3",
+    "nano-3": "nano3",
+    "nano-banana-3": "nano3",
+    banana3: "nano3",
+    "nano2.1": "nano2.1",
+    nano21: "nano2.1",
+    "nano-2.1": "nano2.1",
+    nano2: "nano2.1",
+    "nano-pro": "nano-pro",
+    nanopro: "nano-pro",
+    "nano2-lite": "nano2-lite",
+    "nano-2-lite": "nano2-lite",
+  };
+  return map[s] || "nano3";
+}
+
+export function getModelSpec(modelId) {
+  const normalized = normalizeModelAlias(modelId);
+  return SUPPORTED_MODELS.find((m) => m.id === normalized) || SUPPORTED_MODELS[0];
+}
+
+export function normalizeAspect(raw) {
+  const s = String(raw || "1:1").trim();
+  return SUPPORTED_ASPECTS.includes(s) ? s : "1:1";
+}
+
+export function normalizeThinkingLevel(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  return ["low", "medium", "high"].includes(s) ? s : "";
+}
+
+export function normalizeCount(raw) {
+  const n = Number.parseInt(String(raw ?? "1"), 10);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(1, Math.min(4, n));
+}
+
+export function normalizeLocalPath(rawInput) {
+  if (typeof rawInput !== "string") return "";
+  let s = rawInput.trim();
+  if (!s || s.includes("\0")) return "";
+  if (
+    (s.startsWith('"') && s.endsWith('"')) ||
+    (s.startsWith("'") && s.endsWith("'")) ||
+    (s.startsWith("`") && s.endsWith("`"))
+  ) {
+    s = s.slice(1, -1).trim();
+  }
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = fileURLToPath(s);
+    } catch {
+      s = decodeURIComponent(s.replace(/^file:\/\//i, ""));
+    }
+  }
+  if (s === "~") {
+    s = homedir();
+  } else if (s.startsWith("~/")) {
+    s = resolve(homedir(), s.slice(2));
+  }
+  if (!s || !isAbsolute(s)) return "";
+  return resolve(s);
+}
+
+export function detectImageDimensions(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 24) return { width: 0, height: 0 };
+  // PNG
+  if (
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return {
+      width: buffer.readUInt32BE(16),
+      height: buffer.readUInt32BE(20),
+    };
+  }
+  // GIF
+  if (buffer.slice(0, 3).toString("ascii") === "GIF") {
+    return {
+      width: buffer.readUInt16LE(6),
+      height: buffer.readUInt16LE(8),
+    };
+  }
+  // WebP
+  if (
+    buffer.slice(0, 4).toString("ascii") === "RIFF" &&
+    buffer.slice(8, 12).toString("ascii") === "WEBP"
+  ) {
+    const chunk = buffer.slice(12, 16).toString("ascii");
+    if (chunk === "VP8X" && buffer.length >= 30) {
+      const w = 1 + (buffer[24] | (buffer[25] << 8) | (buffer[26] << 16));
+      const h = 1 + (buffer[27] | (buffer[28] << 8) | (buffer[29] << 16));
+      return { width: w, height: h };
+    }
+    if (chunk === "VP8 " && buffer.length >= 30) {
+      return {
+        width: buffer.readUInt16LE(26) & 0x3fff,
+        height: buffer.readUInt16LE(28) & 0x3fff,
+      };
+    }
+    if (chunk === "VP8L" && buffer.length >= 25) {
+      const b0 = buffer[21];
+      const b1 = buffer[22];
+      const b2 = buffer[23];
+      const b3 = buffer[24];
+      const bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >> 14) & 0x3fff) + 1,
+      };
+    }
+  }
+  // JPEG
+  if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < buffer.length) {
+      if (buffer[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buffer[offset + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buffer.readUInt16BE(offset + 2);
+      if (segLen < 2) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        if (offset + 9 <= buffer.length) {
+          return {
+            height: buffer.readUInt16BE(offset + 5),
+            width: buffer.readUInt16BE(offset + 7),
+          };
+        }
+      }
+      offset += 2 + segLen;
+    }
+  }
+  return { width: 0, height: 0 };
+}
+
+export function readImageDimensionsFromFile(filePath) {
+  try {
+    const buf = readFileSync(filePath);
+    return detectImageDimensions(buf);
+  } catch {
+    return { width: 0, height: 0 };
+  }
+}
+
+export function isSubPath(parentDir, candidatePath) {
+  const rel = relative(resolve(parentDir), resolve(candidatePath));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+export function isPathAllowedForRead(rawPath, { baseDir = DEFAULT_BASE_DIR, allowedRoots = [], registeredPaths = new Set() } = {}) {
+  const normalized = normalizeLocalPath(rawPath);
+  if (!normalized) return { ok: false, reason: "无效的图片路径" };
+  const ext = extname(normalized).toLowerCase();
+  const mime = IMAGE_MIME_BY_EXT[ext];
+  if (!mime) return { ok: false, reason: "仅允许读取常见图片格式文件" };
+
+  if (registeredPaths && registeredPaths.has(normalized)) {
+    return { ok: true, path: normalized, mime };
+  }
+  const roots = [baseDir, DEFAULT_GFLOW_DOWNLOAD_DIR, ...allowedRoots].filter(Boolean);
+  for (const root of roots) {
+    if (isSubPath(root, normalized)) {
+      return { ok: true, path: normalized, mime };
+    }
+  }
+  return { ok: false, reason: "路径不在画布安全白名单范围内，已拒绝访问" };
+}
+
+export function createDefaultState(sessionId = "default") {
+  return {
+    version: 1,
+    sessionId: sanitizeSessionId(sessionId),
+    viewport: { x: 40, y: 40, zoom: 1 },
+    nodes: [],
+    edges: [],
+    settings: {
+      provider: "auto",
+      localaiPreset: "qwen21",
+      model: "nano3",
+      aspect: "1:1",
+      count: 1,
+      thinkingLevel: "",
+      projectId: DEFAULT_PROJECT_ID,
+      workspaceDir: "",
+    },
+    updatedAt: Date.now(),
+  };
+}
+
+export function buildAnnotatedEditPrompt({ prompt = "", annotations = [], extraRefCount = 0 } = {}) {
+  const validItems = (Array.isArray(annotations) ? annotations : [])
+    .map((item, idx) => ({
+      index: Number(item?.index) > 0 ? Number(item.index) : idx + 1,
+      tool: String(item?.tool || "brush"),
+      instruction: String(item?.instruction || item?.text || "").trim(),
+      label: String(item?.label || "").trim(),
+    }))
+    .filter((item) => item.instruction || item.label);
+
+  const toolNameMap = {
+    brush: "涂抹区域",
+    rect: "矩形框选区域",
+    arrow: "箭头指向位置",
+    text: "文字标注位置",
+  };
+
+  const lines = [
+    "这是一次基于位置引导图的精准局部改图任务（Precision Localized Image Editing）：",
+    "- 参考图 1（Image 1）：原始干净底图，作为最终成图的基底，保留其构图、光影、质感与主体身份。",
+    "- 参考图 2（Image 2）：与图 1 像素严格对齐的位置引导图，上面的红圈、矩形框、箭头、高亮涂抹与 ①②③ 数字编号仅用于指示修改区域。",
+  ];
+
+  if (extraRefCount > 0) {
+    lines.push(
+      `- 参考图 3 至 图 ${2 + extraRefCount}（Image 3..${2 + extraRefCount}）：额外提供的外观/风格/道具参考图，按下方要求自然融入目标区域。`,
+    );
+  }
+
+  if (validItems.length > 0) {
+    lines.push("", "请严格按照编号位置逐项执行修改（Localized Edit Instructions）：");
+    for (const item of validItems) {
+      const badge = formatCircledNumber(item.index);
+      const regionDesc = toolNameMap[item.tool] || "标注区域";
+      const detail = item.instruction || item.label;
+      lines.push(`${badge} [${regionDesc}]：${detail}`);
+    }
+  }
+
+  const trimmedPrompt = String(prompt || "").trim();
+  if (trimmedPrompt) {
+    lines.push("", `整体补充要求（Global Guidance）：${trimmedPrompt}`);
+  }
+
+  lines.push(
+    "",
+    "硬性视觉约束（CRITICAL CONSTRAINTS）：",
+    "1. 严禁将参考图 2 中的任何红圈、矩形框、箭头、涂抹色块、文字批注或 ①②③ 数字编号绘制或残留在最终成品图中！（NEVER render any red circles, boxes, arrows, brush highlights, text labels, or circled numbers from Image 2 into the final output image.）",
+    "2. 所有未被标注的区域必须与参考图 1 保持高度一致，不得随意改变人物五官、背景结构、视角与整体色调。（Keep all unannotated regions strictly faithful to Image 1.）",
+    "3. 修改区域与周围环境的光影、透视、景深和边缘融合必须自然真实，无贴图感。",
+  );
+
+  return lines.join("\n");
+}
+
+export function buildGflowArgs({
+  mode = "t2i",
+  prompt = "",
+  refs = [],
+  model = "nano3",
+  aspect = "1:1",
+  count = 1,
+  thinkingLevel = "",
+  projectId = "",
+  outDir = "",
+  mediaId = "",
+  scale = "2k",
+} = {}) {
+  const normalizedMode = String(mode || "t2i").toLowerCase();
+
+  if (normalizedMode === "upscale") {
+    const cleanMediaId = String(mediaId || "").trim();
+    if (!cleanMediaId) throw new Error("缺少待超分图片的 mediaId");
+    const cleanScale = String(scale || "2k").trim().toLowerCase();
+    if (cleanScale !== "2k" && cleanScale !== "4k") {
+      throw new Error("超分倍率仅支持 2k 或 4k");
+    }
+    const args = ["image", "upscale", cleanMediaId, "--scale", cleanScale, "--json"];
+    if (projectId && String(projectId).trim()) {
+      args.push("--project", String(projectId).trim());
+    }
+    if (outDir && String(outDir).trim()) {
+      args.push("--out", String(outDir).trim());
+    }
+    return args;
+  }
+
+  const cleanPrompt = String(prompt || "").trim();
+  if (!cleanPrompt) throw new Error("提示词不能为空");
+
+  const modelSpec = getModelSpec(model);
+  const cleanAspect = normalizeAspect(aspect);
+  const cleanCount = normalizeCount(count);
+  const cleanThinking = normalizeThinkingLevel(thinkingLevel);
+  const cleanRefs = (Array.isArray(refs) ? refs : []).map((r) => String(r || "").trim()).filter(Boolean);
+
+  if (normalizedMode === "i2i" || cleanRefs.length > 0) {
+    if (cleanRefs.length === 0) throw new Error("图生图模式至少需要一张参考图");
+    const limitedRefs = cleanRefs.slice(0, modelSpec.maxRefs);
+    const args = ["image", "i2i", cleanPrompt];
+    for (const refPath of limitedRefs) {
+      args.push("--ref", refPath);
+    }
+    args.push("--model", modelSpec.id, "--aspect", cleanAspect, "-n", String(cleanCount), "--json");
+    if (projectId && String(projectId).trim()) {
+      args.push("--project", String(projectId).trim());
+    }
+    if (cleanThinking) {
+      args.push("--thinking-level", cleanThinking);
+    }
+    if (outDir && String(outDir).trim()) {
+      args.push("--out", String(outDir).trim());
+    }
+    return args;
+  }
+
+  const args = [
+    "image",
+    "t2i",
+    cleanPrompt,
+    "--model",
+    modelSpec.id,
+    "--aspect",
+    cleanAspect,
+    "-n",
+    String(cleanCount),
+    "--json",
+  ];
+  if (projectId && String(projectId).trim()) {
+    args.push("--project", String(projectId).trim());
+  }
+  if (cleanThinking) {
+    args.push("--thinking-level", cleanThinking);
+  }
+  if (outDir && String(outDir).trim()) {
+    args.push("--out", String(outDir).trim());
+  }
+  return args;
+}
+
+export function parseGflowJsonOutput(stdout) {
+  const raw = String(stdout || "").trim();
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {}
+  // 容错提取最后一个完整 JSON 对象（避免前置日志污染）
+  const lastClose = raw.lastIndexOf("}");
+  if (lastClose < 0) return null;
+  for (let i = raw.indexOf("{"); i >= 0 && i < lastClose; i = raw.indexOf("{", i + 1)) {
+    const candidate = raw.slice(i, lastClose + 1);
+    try {
+      return JSON.parse(candidate);
+    } catch {}
+  }
+  return null;
+}
+
+export function computeCardGeometry(width, height, baseWidth = 280) {
+  const w = Number(width) > 0 ? Number(width) : 1024;
+  const h = Number(height) > 0 ? Number(height) : 1024;
+  const ratio = h / w;
+  const cardWidth = baseWidth;
+  const imageHeight = Math.max(140, Math.min(440, Math.round(cardWidth * ratio)));
+  const cardHeight = imageHeight + 48; // 底部元数据条高度
+  return { cardWidth, cardHeight };
+}
+
+export function computeNextNodePositions(existingNodes, parentNode, count, cardWidth = 280, cardHeight = 328) {
+  const nodes = Array.isArray(existingNodes) ? existingNodes : [];
+  const gapX = 110;
+  const gapY = 48;
+
+  let baseX = 120;
+  let baseY = 120;
+  if (parentNode && Number.isFinite(parentNode.x) && Number.isFinite(parentNode.y)) {
+    const pw = Number(parentNode.cardWidth) || 280;
+    baseX = Math.round(parentNode.x + pw + gapX);
+    baseY = Math.round(parentNode.y);
+  } else if (nodes.length > 0) {
+    let maxRight = 0;
+    let anchorY = 120;
+    for (const n of nodes) {
+      const right = (Number(n.x) || 0) + (Number(n.cardWidth) || 280);
+      if (right >= maxRight) {
+        maxRight = right;
+        anchorY = Number(n.y) || 120;
+      }
+    }
+    baseX = Math.round(maxRight + gapX);
+    baseY = Math.round(anchorY);
+  }
+
+  const occupied = nodes.map((n) => ({
+    x: Number(n.x) || 0,
+    y: Number(n.y) || 0,
+    w: Number(n.cardWidth) || 280,
+    h: Number(n.cardHeight) || 328,
+  }));
+
+  const overlaps = (x, y, w, h) =>
+    occupied.some(
+      (b) =>
+        x < b.x + b.w + 24 &&
+        x + w + 24 > b.x &&
+        y < b.y + b.h + 24 &&
+        y + h + 24 > b.y,
+    );
+
+  const positions = [];
+  for (let i = 0; i < count; i++) {
+    let x = baseX;
+    let y = baseY + i * (cardHeight + gapY);
+    let guard = 0;
+    while (overlaps(x, y, cardWidth, cardHeight) && guard < 40) {
+      y += Math.round(cardHeight * 0.55) + gapY;
+      guard += 1;
+    }
+    positions.push({ x, y });
+    occupied.push({ x, y, w: cardWidth, h: cardHeight });
+  }
+  return positions;
+}
+
+export function isAllowedOrigin(req) {
+  const origin = req?.headers?.origin;
+  if (!origin) return true;
+  if (origin === "null" || origin.startsWith("dsh-app://")) return true;
+  try {
+    const parsed = new URL(origin);
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1";
+  } catch {
+    return false;
+  }
+}
+
+async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
+  if (req && typeof req.body === "object" && req.body !== null) {
+    return req.body;
+  }
+  return await new Promise((resolvePromise, rejectPromise) => {
+    const chunks = [];
+    let total = 0;
+    req.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        rejectPromise(new Error("请求体超过大小限制"));
+        req.destroy?.();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const text = Buffer.concat(chunks).toString("utf8").trim();
+      if (!text) return resolvePromise({});
+      try {
+        resolvePromise(JSON.parse(text));
+      } catch {
+        rejectPromise(new Error("请求体不是合法的 JSON 格式"));
+      }
+    });
+    req.on("error", (err) => rejectPromise(err));
+  });
+}
+
+function sendJson(res, status, data) {
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(JSON.stringify(data));
+}
+
+function defaultRevealFile(targetPath) {
+  return new Promise((resolvePromise) => {
+    const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
+    const args =
+      process.platform === "darwin"
+        ? ["-R", targetPath]
+        : process.platform === "win32"
+          ? [`/select,${targetPath}`]
+          : [dirname(targetPath)];
+    execFile(cmd, args, { timeout: 10_000 }, (err) => {
+      if (err) resolvePromise({ ok: false, error: err.message || "无法在访达中打开" });
+      else resolvePromise({ ok: true });
+    });
+  });
+}
+
+export function createBananaCanvasRuntime({
+  baseDir = DEFAULT_BASE_DIR,
+  gflowBin = DEFAULT_GFLOW_BIN,
+  defaultProjectId = DEFAULT_PROJECT_ID,
+  gflowDailyLimit = DEFAULT_GFLOW_DAILY_LIMIT,
+  browserOsMcpUrl = DEFAULT_BROWSEROS_MCP_URL,
+  localAiBrokerPath = DEFAULT_LOCALAI_BROKER_PATH,
+  spawnFn = spawn,
+  execFileFn = execFile,
+  revealFn = defaultRevealFile,
+  allowedRoots = [],
+  execGflow = null,
+  execGeminiWeb = null,
+  execLocalAi = null,
+  probeProviders = null,
+  usageTracker: externalUsageTracker = null,
+} = {}) {
+  const sessionsRoot = join(baseDir, "sessions");
+  const writeQueues = new Map();
+  const jobs = new Map();
+  const activeProcs = new Map();
+  const activeControllers = new Map();
+  const registeredPaths = new Set();
+  const usageTracker =
+    externalUsageTracker || new UsageTracker({ baseDir, gflowDailyLimit });
+
+  function ensureSessionDirs(sessionId) {
+    const safeId = sanitizeSessionId(sessionId);
+    const sessionDir = join(sessionsRoot, safeId);
+    const assetsDir = join(sessionDir, "assets");
+    mkdirSync(assetsDir, { recursive: true });
+    return {
+      safeId,
+      sessionDir,
+      assetsDir,
+      statePath: join(sessionDir, "state.json"),
+    };
+  }
+
+  function registerStatePaths(state) {
+    if (!state || !Array.isArray(state.nodes)) return;
+    for (const node of state.nodes) {
+      if (node?.imagePath) {
+        const p = normalizeLocalPath(node.imagePath);
+        if (p) registeredPaths.add(p);
+      }
+      if (node?.annotatedPath) {
+        const p = normalizeLocalPath(node.annotatedPath);
+        if (p) registeredPaths.add(p);
+      }
+    }
+  }
+
+  function loadSessionState(sessionId) {
+    const { safeId, statePath } = ensureSessionDirs(sessionId);
+    if (!existsSync(statePath)) {
+      const fresh = createDefaultState(safeId);
+      fresh.settings.projectId = defaultProjectId;
+      return fresh;
+    }
+    try {
+      const raw = readFileSync(statePath, "utf8");
+      const parsed = JSON.parse(raw);
+      const base = createDefaultState(safeId);
+      const merged = {
+        ...base,
+        ...parsed,
+        sessionId: safeId,
+        viewport: { ...base.viewport, ...(parsed?.viewport || {}) },
+        nodes: Array.isArray(parsed?.nodes) ? parsed.nodes : [],
+        edges: Array.isArray(parsed?.edges) ? parsed.edges : [],
+        settings: {
+          ...base.settings,
+          projectId: defaultProjectId,
+          ...(parsed?.settings || {}),
+        },
+      };
+      registerStatePaths(merged);
+      return merged;
+    } catch {
+      const fresh = createDefaultState(safeId);
+      fresh.settings.projectId = defaultProjectId;
+      return fresh;
+    }
+  }
+
+  function writeStateAtomically(statePath, state) {
+    mkdirSync(dirname(statePath), { recursive: true });
+    const tmpPath = `${statePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    const payload = JSON.stringify(state, null, 2);
+    writeFileSync(tmpPath, payload, "utf8");
+    renameSync(tmpPath, statePath);
+  }
+
+  function enqueueSessionWrite(sessionId, mutator) {
+    const safeId = sanitizeSessionId(sessionId);
+    const prev = writeQueues.get(safeId) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        const { statePath } = ensureSessionDirs(safeId);
+        const current = loadSessionState(safeId);
+        const updated = await mutator(current);
+        const finalState = {
+          ...(updated || current),
+          sessionId: safeId,
+          updatedAt: Date.now(),
+        };
+        registerStatePaths(finalState);
+        writeStateAtomically(statePath, finalState);
+        return finalState;
+      });
+    writeQueues.set(safeId, next);
+    return next;
+  }
+
+  // 启动时预扫描已有会话中的图片路径到白名单
+  function hydrateRegisteredPaths() {
+    try {
+      if (!existsSync(sessionsRoot)) return;
+      for (const entry of readdirSync(sessionsRoot)) {
+        const sp = join(sessionsRoot, entry, "state.json");
+        if (!existsSync(sp)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(sp, "utf8"));
+          registerStatePaths(parsed);
+        } catch {}
+      }
+    } catch {}
+  }
+  hydrateRegisteredPaths();
+
+  function buildFileUrl(filePath) {
+    return `/plugins/banana-canvas/file?path=${encodeURIComponent(filePath)}`;
+  }
+
+  function saveDataUrlToAssets(sessionId, dataUrl, prefix = "img") {
+    const match = String(dataUrl || "").match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/);
+    if (!match) {
+      throw new Error("无效的图片数据格式，仅支持常见图片的 Base64 DataURL");
+    }
+    const mime = match[1].toLowerCase();
+    const ext = EXT_BY_MIME[mime];
+    if (!ext) {
+      throw new Error(`不支持的图片类型：${mime}`);
+    }
+    const buffer = Buffer.from(match[2], "base64");
+    if (!buffer.length) {
+      throw new Error("图片数据为空");
+    }
+    const { assetsDir } = ensureSessionDirs(sessionId);
+    const id = `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const filePath = join(assetsDir, `${id}${ext}`);
+    writeFileSync(filePath, buffer);
+    registeredPaths.add(filePath);
+    const dims = detectImageDimensions(buffer);
+    return {
+      id,
+      path: filePath,
+      url: buildFileUrl(filePath),
+      width: dims.width,
+      height: dims.height,
+    };
+  }
+
+  function copyLocalImageToAssets(sessionId, rawPath, prefix = "import") {
+    const normalized = normalizeLocalPath(rawPath);
+    if (!normalized) throw new Error("无效的本地图片路径");
+    const ext = extname(normalized).toLowerCase();
+    if (!IMAGE_MIME_BY_EXT[ext]) throw new Error("仅支持导入 PNG/JPG/WebP/GIF/BMP/AVIF 图片");
+    if (!existsSync(normalized)) throw new Error(`图片文件不存在：${normalized}`);
+    const st = statSync(normalized);
+    if (!st.isFile()) throw new Error("目标路径不是普通文件");
+    const { assetsDir } = ensureSessionDirs(sessionId);
+    const id = `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const destPath = join(assetsDir, `${id}${ext}`);
+    copyFileSync(normalized, destPath);
+    registeredPaths.add(destPath);
+    const dims = readImageDimensionsFromFile(destPath);
+    return {
+      id,
+      path: destPath,
+      url: buildFileUrl(destPath),
+      width: dims.width,
+      height: dims.height,
+    };
+  }
+
+  function checkGflowBinary() {
+    return new Promise((resolvePromise) => {
+      const binExists = existsSync(gflowBin);
+      if (!binExists) {
+        resolvePromise({
+          ok: false,
+          gflowPath: gflowBin,
+          gflowInstalled: false,
+          version: "",
+          error: `未找到 gflow 可执行文件：${gflowBin}`,
+        });
+        return;
+      }
+      execFileFn(gflowBin, ["--version"], { timeout: 6000 }, (err, stdout, stderr) => {
+        const versionText = String(stdout || stderr || "").trim();
+        resolvePromise({
+          ok: !err,
+          gflowPath: gflowBin,
+          gflowInstalled: true,
+          version: versionText || "unknown",
+          error: err ? err.message : undefined,
+        });
+      });
+    });
+  }
+
+  async function checkHealth() {
+    const usage = usageTracker.getTodayUsage();
+    const gflowInfo = await checkGflowBinary();
+
+    let geminiWebProbe;
+    let localAiProbe;
+    if (typeof probeProviders === "function") {
+      const custom = (await probeProviders()) || {};
+      geminiWebProbe = custom.geminiWeb || { ok: false, url: browserOsMcpUrl, latencyMs: 0 };
+      localAiProbe = custom.localai || { ok: false, presets: [] };
+    } else {
+      [geminiWebProbe, localAiProbe] = await Promise.all([
+        probeGeminiWeb({ serverUrl: browserOsMcpUrl, timeoutMs: 3_000 }),
+        probeLocalAi({ brokerPath: localAiBrokerPath, execFileFn, timeoutMs: 5_000 }),
+      ]);
+    }
+
+    const providers = {
+      gflow: {
+        ok: gflowInfo.ok,
+        version: gflowInfo.version,
+        dailyCount: usage.gflow,
+        dailyLimit: usage.gflowLimit,
+        limitReached: usage.gflowLimitReached,
+      },
+      geminiWeb: {
+        ok: Boolean(geminiWebProbe?.ok),
+        url: geminiWebProbe?.url || browserOsMcpUrl,
+        latencyMs: Number(geminiWebProbe?.latencyMs) || 0,
+        dailyCount: usage["gemini-web"],
+        error: geminiWebProbe?.error,
+      },
+      localai: {
+        ok: Boolean(localAiProbe?.ok),
+        presets: Array.isArray(localAiProbe?.presets) ? localAiProbe.presets : [],
+        dailyCount: usage.localai,
+        error: localAiProbe?.error,
+      },
+    };
+
+    return {
+      ok: Boolean(gflowInfo.ok || providers.geminiWeb.ok || providers.localai.ok),
+      gflowPath: gflowInfo.gflowPath,
+      gflowInstalled: gflowInfo.gflowInstalled,
+      version: gflowInfo.version,
+      models: SUPPORTED_MODELS,
+      aspects: SUPPORTED_ASPECTS,
+      defaultProjectId,
+      providers,
+      usage,
+      error: gflowInfo.error,
+    };
+  }
+
+  function serializeJob(job) {
+    if (!job) return null;
+    return {
+      id: job.id,
+      sessionId: job.sessionId,
+      type: job.type,
+      mode: job.mode,
+      status: job.status,
+      requestedProvider: job.requestedProvider || "auto",
+      provider: job.provider || "gflow",
+      localaiPreset: job.localaiPreset || "qwen21",
+      fallbackFrom: job.fallbackFrom || "",
+      fallbackReason: job.fallbackReason || "",
+      prompt: job.prompt,
+      finalPrompt: job.finalPrompt,
+      model: job.model,
+      aspect: job.aspect,
+      count: job.count,
+      thinkingLevel: job.thinkingLevel,
+      projectId: job.projectId,
+      sourceNodeId: job.sourceNodeId,
+      refNodeIds: job.refNodeIds,
+      scale: job.scale,
+      createdAt: job.createdAt,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      elapsedMs:
+        job.finishedAt && job.startedAt
+          ? job.finishedAt - job.startedAt
+          : job.startedAt
+            ? Date.now() - job.startedAt
+            : 0,
+      logs: job.logs.slice(-20),
+      outputs: job.outputs,
+      createdNodeIds: job.createdNodeIds,
+      error: job.error,
+    };
+  }
+
+  function appendJobLog(job, text) {
+    const lines = String(text || "")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      job.logs.push(line.slice(0, 300));
+    }
+    if (job.logs.length > MAX_LOG_LINES) {
+      job.logs = job.logs.slice(-MAX_LOG_LINES);
+    }
+  }
+
+  function startGenerateJob(payload = {}) {
+    const sessionId = sanitizeSessionId(payload.sessionId || "default");
+    const requestedProvider = normalizeProvider(payload.provider || "auto");
+    const modelSpec = getModelSpec(payload.model || "nano3");
+    const aspect = normalizeAspect(payload.aspect || "1:1");
+    const count = normalizeCount(payload.count ?? 1);
+    const thinkingLevel = normalizeThinkingLevel(payload.thinkingLevel || "");
+    const projectId =
+      payload.projectId !== undefined ? String(payload.projectId || "").trim() : defaultProjectId;
+    const rawPrompt = String(payload.prompt || "").trim();
+    const annotations = Array.isArray(payload.annotations) ? payload.annotations : [];
+    const sourceNodeId = String(payload.sourceNodeId || "").trim();
+    const extraRefNodeIds = Array.isArray(payload.extraRefNodeIds)
+      ? payload.extraRefNodeIds.map((x) => String(x || "").trim()).filter(Boolean)
+      : [];
+    const allowLocalAiFallback = Boolean(payload.allowLocalAiFallback);
+
+    const refs = [];
+    let annotatedPath = "";
+    const extraRefs = Array.isArray(payload.extraRefPaths)
+      ? payload.extraRefPaths.map((p) => normalizeLocalPath(p)).filter(Boolean)
+      : [];
+
+    const sourceImagePath = normalizeLocalPath(payload.sourceImagePath || "");
+    const isAnnotatedMode = Boolean(payload.annotatedImageDataUrl) && Boolean(sourceImagePath);
+
+    let finalPrompt = rawPrompt;
+    let effectiveMode = String(payload.mode || "").toLowerCase();
+
+    if (isAnnotatedMode) {
+      const savedGuide = saveDataUrlToAssets(sessionId, payload.annotatedImageDataUrl, "guide");
+      annotatedPath = savedGuide.path;
+      refs.push(sourceImagePath, annotatedPath, ...extraRefs);
+      finalPrompt = buildAnnotatedEditPrompt({
+        prompt: rawPrompt,
+        annotations,
+        extraRefCount: extraRefs.length,
+      });
+      effectiveMode = "i2i";
+    } else {
+      if (sourceImagePath) refs.push(sourceImagePath);
+      for (const p of extraRefs) {
+        if (!refs.includes(p)) refs.push(p);
+      }
+      effectiveMode = refs.length > 0 ? "i2i" : "t2i";
+    }
+
+    if (!finalPrompt) {
+      throw new Error("请输入提示词或至少一条编号修改要求");
+    }
+
+    const localaiPreset = normalizeLocalAiPreset(payload.localaiPreset || "qwen21", refs.length > 0);
+    const { assetsDir } = ensureSessionDirs(sessionId);
+    const args = buildGflowArgs({
+      mode: effectiveMode,
+      prompt: finalPrompt,
+      refs,
+      model: modelSpec.id,
+      aspect,
+      count,
+      thinkingLevel,
+      projectId,
+      outDir: assetsDir,
+    });
+
+    const jobId = `job-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const job = {
+      id: jobId,
+      sessionId,
+      type: isAnnotatedMode ? "annotated-edit" : effectiveMode,
+      mode: effectiveMode,
+      status: "queued",
+      requestedProvider,
+      provider: requestedProvider === "auto" ? "gflow" : requestedProvider,
+      localaiPreset,
+      fallbackFrom: "",
+      fallbackReason: "",
+      prompt: rawPrompt || finalPrompt.slice(0, 120),
+      finalPrompt,
+      model: modelSpec.id,
+      aspect,
+      count,
+      thinkingLevel,
+      projectId,
+      sourceNodeId,
+      refNodeIds: extraRefNodeIds,
+      annotations,
+      annotatedPath,
+      createdAt: Date.now(),
+      startedAt: 0,
+      finishedAt: 0,
+      logs: [],
+      outputs: [],
+      createdNodeIds: [],
+      error: null,
+    };
+    jobs.set(jobId, job);
+
+    const runPromise = runRoutedGenerateJob(job, {
+      args,
+      refs,
+      assetsDir,
+      allowLocalAiFallback,
+    });
+    job._promise = runPromise;
+    return { job: serializeJob(job), promise: runPromise };
+  }
+
+  function startUpscaleJob(payload = {}) {
+    const sessionId = sanitizeSessionId(payload.sessionId || "default");
+    const sourceNodeId = String(payload.sourceNodeId || "").trim();
+    const scale = String(payload.scale || "2k").trim().toLowerCase();
+    if (scale !== "2k" && scale !== "4k") {
+      throw new Error("超分倍率仅支持 2k 或 4k");
+    }
+    const state = loadSessionState(sessionId);
+    const sourceNode = sourceNodeId ? state.nodes.find((n) => n.id === sourceNodeId) : null;
+    const mediaId = String(payload.mediaName || payload.mediaId || sourceNode?.mediaName || "").trim();
+    if (!mediaId) {
+      throw new Error("该图片缺少 Flow 媒体编号（仅支持对 Flow 生成的图片进行 2K/4K 超清放大）");
+    }
+    const projectId =
+      String(payload.projectId || sourceNode?.projectId || state.settings?.projectId || defaultProjectId).trim();
+    const { assetsDir } = ensureSessionDirs(sessionId);
+    const args = buildGflowArgs({
+      mode: "upscale",
+      mediaId,
+      scale,
+      projectId,
+      outDir: assetsDir,
+    });
+
+    const jobId = `upscale-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const job = {
+      id: jobId,
+      sessionId,
+      type: "upscale",
+      mode: "upscale",
+      status: "queued",
+      requestedProvider: "gflow",
+      provider: "gflow",
+      localaiPreset: "",
+      fallbackFrom: "",
+      fallbackReason: "",
+      prompt: `${scale.toUpperCase()} 超清放大`,
+      finalPrompt: `${scale.toUpperCase()} 超清放大`,
+      model: sourceNode?.model || "nano3",
+      aspect: sourceNode?.aspect || "1:1",
+      count: 1,
+      thinkingLevel: "",
+      projectId,
+      sourceNodeId,
+      refNodeIds: [],
+      scale,
+      createdAt: Date.now(),
+      startedAt: 0,
+      finishedAt: 0,
+      logs: [],
+      outputs: [],
+      createdNodeIds: [],
+      error: null,
+    };
+    jobs.set(jobId, job);
+
+    const runPromise = runUpscaleGflowJob(job, args);
+    job._promise = runPromise;
+    return { job: serializeJob(job), promise: runPromise };
+  }
+
+  function runGflowSubprocess(job, args, signal) {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (signal?.aborted) {
+        rejectPromise(new Error("用户已取消任务"));
+        return;
+      }
+      appendJobLog(job, `启动通道 GFlow：gflow ${args.slice(0, 3).join(" ")}`);
+      let stdout = "";
+      let stderr = "";
+      let child;
+      try {
+        child = spawnFn(gflowBin, args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env },
+        });
+      } catch (err) {
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      activeProcs.set(job.id, child);
+      const onAbort = () => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout?.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        stdout += text;
+        appendJobLog(job, text);
+      });
+      child.stderr?.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        stderr += text;
+        appendJobLog(job, text);
+      });
+
+      child.on("error", (err) => {
+        activeProcs.delete(job.id);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+      });
+
+      child.on("close", (code) => {
+        activeProcs.delete(job.id);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (job.status === "cancelled" || signal?.aborted) {
+          rejectPromise(new Error("用户已取消任务"));
+          return;
+        }
+        const parsed = parseGflowJsonOutput(stdout);
+        const rawImages = extractOutputImages(parsed);
+        if (code !== 0 || rawImages.length === 0) {
+          const detail =
+            parsed?.error ||
+            parsed?.message ||
+            stderr.trim().split(/\r?\n/).slice(-3).join(" | ") ||
+            `gflow 退出码 ${code}`;
+          rejectPromise(new Error(detail));
+          return;
+        }
+        resolvePromise({
+          ok: true,
+          provider: "gflow",
+          model: job.model,
+          project_id: String(parsed?.project_id || job.projectId || ""),
+          images: rawImages,
+        });
+      });
+    });
+  }
+
+  async function persistJobOutputsToCanvas(job, result) {
+    const rawImages = extractOutputImages(result);
+    if (rawImages.length === 0) {
+      throw new Error("未收到任何有效生成图片");
+    }
+
+    const outputs = rawImages.map((img) => {
+      const normalizedPath = normalizeLocalPath(img.local_path || img.path || "");
+      if (normalizedPath) registeredPaths.add(normalizedPath);
+      let width = Number(img.dimensions?.width || img.width || 0);
+      let height = Number(img.dimensions?.height || img.height || 0);
+      if ((!width || !height) && normalizedPath && existsSync(normalizedPath)) {
+        const dims = readImageDimensionsFromFile(normalizedPath);
+        width = dims.width;
+        height = dims.height;
+      }
+      return {
+        path: normalizedPath,
+        url: normalizedPath ? buildFileUrl(normalizedPath) : "",
+        mediaName: String(img.media_name || img.media_id || img.id || ""),
+        width,
+        height,
+        projectId: String(result?.project_id || job.projectId || ""),
+      };
+    });
+
+    job.outputs = outputs;
+    const effectiveProvider = result.provider || job.provider || "gflow";
+    const effectiveModel = result.model || job.model;
+    const fallbackFrom = result.fallbackFrom || "";
+    const fallbackReason = result.fallbackReason || "";
+
+    job.provider = effectiveProvider;
+    job.model = effectiveModel;
+    job.fallbackFrom = fallbackFrom;
+    job.fallbackReason = fallbackReason;
+
+    const createdIds = [];
+    await enqueueSessionWrite(job.sessionId, (state) => {
+      const parentNode = job.sourceNodeId
+        ? state.nodes.find((n) => n.id === job.sourceNodeId) || null
+        : null;
+      const firstDims = computeCardGeometry(outputs[0]?.width, outputs[0]?.height);
+      const positions = computeNextNodePositions(
+        state.nodes,
+        parentNode,
+        outputs.length,
+        firstDims.cardWidth,
+        firstDims.cardHeight,
+      );
+
+      for (let i = 0; i < outputs.length; i++) {
+        const out = outputs[i];
+        const geom = computeCardGeometry(out.width, out.height);
+        const nodeId = `node-${Date.now()}-${randomUUID().slice(0, 6)}`;
+        const node = {
+          id: nodeId,
+          kind: "image",
+          title:
+            job.type === "upscale"
+              ? `${(job.scale || "2k").toUpperCase()} 超清版`
+              : (job.prompt || "生成图像").slice(0, 32),
+          imagePath: out.path,
+          url: out.url,
+          mediaName: out.mediaName,
+          width: out.width,
+          height: out.height,
+          x: positions[i].x,
+          y: positions[i].y,
+          cardWidth: geom.cardWidth,
+          cardHeight: geom.cardHeight,
+          prompt: job.prompt,
+          finalPrompt: job.finalPrompt,
+          model: effectiveModel,
+          provider: effectiveProvider,
+          fallbackFrom,
+          fallbackReason,
+          aspect: job.aspect,
+          thinkingLevel: job.thinkingLevel,
+          projectId: out.projectId || job.projectId,
+          parentNodeId: job.sourceNodeId || "",
+          refNodeIds: job.refNodeIds || [],
+          annotatedPath: job.annotatedPath || "",
+          scale: job.scale || "",
+          createdAt: Date.now(),
+        };
+        state.nodes.push(node);
+        createdIds.push(nodeId);
+
+        if (job.sourceNodeId) {
+          state.edges.push({
+            id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
+            from: job.sourceNodeId,
+            to: nodeId,
+            kind: job.type === "upscale" ? "upscale" : "parent",
+            prompt: job.prompt,
+            model: effectiveModel,
+            provider: effectiveProvider,
+            createdAt: Date.now(),
+          });
+        }
+        for (const refId of job.refNodeIds || []) {
+          if (refId && refId !== job.sourceNodeId) {
+            state.edges.push({
+              id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
+              from: refId,
+              to: nodeId,
+              kind: "ref",
+              prompt: job.prompt,
+              model: effectiveModel,
+              provider: effectiveProvider,
+              createdAt: Date.now(),
+            });
+          }
+        }
+      }
+      return state;
+    });
+
+    job.createdNodeIds = createdIds;
+    job.status = "completed";
+    job.finishedAt = Date.now();
+    appendJobLog(job, `已完成（通道：${effectiveProvider}），新增 ${createdIds.length} 个画布节点`);
+  }
+
+  async function runRoutedGenerateJob(job, { args, refs, assetsDir, allowLocalAiFallback }) {
+    const controller = new AbortController();
+    activeControllers.set(job.id, controller);
+    job.status = "running";
+    job.startedAt = Date.now();
+
+    const onProgress = (msg) => {
+      if (msg) appendJobLog(job, msg);
+    };
+
+    try {
+      const result = await executeWithProviderRouter({
+        provider: job.requestedProvider,
+        usageTracker,
+        allowLocalAiFallback,
+        onProgress,
+        execGflow: async () => {
+          job.provider = "gflow";
+          if (typeof execGflow === "function") {
+            return await execGflow({ job, args, refs, outputDir: assetsDir, signal: controller.signal, onProgress });
+          }
+          return await runGflowSubprocess(job, args, controller.signal);
+        },
+        execGeminiWeb: async () => {
+          job.provider = "gemini-web";
+          if (typeof execGeminiWeb === "function") {
+            return await execGeminiWeb({
+              job,
+              prompt: job.finalPrompt,
+              aspect: job.aspect,
+              refPaths: refs,
+              outputDir: assetsDir,
+              signal: controller.signal,
+              onProgress,
+            });
+          }
+          return await runGeminiWebImageGeneration({
+            prompt: job.finalPrompt,
+            aspect: job.aspect,
+            refPaths: refs,
+            outputDir: assetsDir,
+            serverUrl: browserOsMcpUrl,
+            signal: controller.signal,
+            onProgress,
+          });
+        },
+        execLocalAi: async () => {
+          job.provider = "localai";
+          if (typeof execLocalAi === "function") {
+            return await execLocalAi({
+              job,
+              prompt: job.finalPrompt,
+              aspect: job.aspect,
+              refPaths: refs,
+              preset: job.localaiPreset,
+              outputDir: assetsDir,
+              signal: controller.signal,
+              onProgress,
+            });
+          }
+          return await runLocalAiImageGeneration({
+            prompt: job.finalPrompt,
+            aspect: job.aspect,
+            refPaths: refs,
+            preset: job.localaiPreset,
+            outputDir: assetsDir,
+            brokerPath: localAiBrokerPath,
+            execFileFn,
+            signal: controller.signal,
+            onProgress,
+          });
+        },
+      });
+
+      if (job.status === "cancelled" || controller.signal.aborted) {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || Date.now();
+        return serializeJob(job);
+      }
+
+      await persistJobOutputsToCanvas(job, result);
+    } catch (err) {
+      if (job.status === "cancelled" || controller.signal.aborted) {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || Date.now();
+      } else {
+        job.status = "failed";
+        job.finishedAt = Date.now();
+        const detail = err instanceof Error ? err.message : String(err);
+        job.error = detail.startsWith("生成失败：") || detail.startsWith("智能接力失败：") ? detail : `生成失败：${detail}`;
+        appendJobLog(job, job.error);
+      }
+    } finally {
+      activeControllers.delete(job.id);
+    }
+    return serializeJob(job);
+  }
+
+  async function runUpscaleGflowJob(job, args) {
+    const controller = new AbortController();
+    activeControllers.set(job.id, controller);
+    job.status = "running";
+    job.startedAt = Date.now();
+    try {
+      const result =
+        typeof execGflow === "function"
+          ? await execGflow({ job, args, refs: [], signal: controller.signal })
+          : await runGflowSubprocess(job, args, controller.signal);
+      if (job.status === "cancelled" || controller.signal.aborted) {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || Date.now();
+        return serializeJob(job);
+      }
+      await persistJobOutputsToCanvas(job, { ...result, provider: "gflow" });
+    } catch (err) {
+      if (job.status === "cancelled" || controller.signal.aborted) {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || Date.now();
+      } else {
+        job.status = "failed";
+        job.finishedAt = Date.now();
+        job.error = `生成失败：${err instanceof Error ? err.message : String(err)}`;
+        appendJobLog(job, job.error);
+      }
+    } finally {
+      activeControllers.delete(job.id);
+    }
+    return serializeJob(job);
+  }
+
+  function extractOutputImages(parsed) {
+    if (!parsed || typeof parsed !== "object") return [];
+    if (Array.isArray(parsed.images) && parsed.images.length > 0) {
+      return parsed.images.filter((img) => img && (img.local_path || img.path));
+    }
+    if (parsed.local_path || parsed.path) {
+      return [parsed];
+    }
+    if (parsed.image && (parsed.image.local_path || parsed.image.path)) {
+      return [parsed.image];
+    }
+    return [];
+  }
+
+  function cancelJob(jobId) {
+    const job = jobs.get(String(jobId || ""));
+    if (!job) return { ok: false, error: "未找到对应的任务" };
+    if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+      return { ok: true, job: serializeJob(job) };
+    }
+    job.status = "cancelled";
+    job.finishedAt = Date.now();
+    job.error = "用户已取消任务";
+    appendJobLog(job, "用户主动取消任务");
+    const ctrl = activeControllers.get(job.id);
+    if (ctrl) {
+      try {
+        ctrl.abort(new Error("用户已取消任务"));
+      } catch {}
+      activeControllers.delete(job.id);
+    }
+    const proc = activeProcs.get(job.id);
+    if (proc) {
+      try {
+        proc.kill("SIGTERM");
+        const killTimer = setTimeout(() => {
+          try {
+            if (!proc.killed) proc.kill("SIGKILL");
+          } catch {}
+        }, 2000);
+        killTimer.unref?.();
+      } catch {}
+      activeProcs.delete(job.id);
+    }
+    return { ok: true, job: serializeJob(job) };
+  }
+
+  function getJob(jobId) {
+    return serializeJob(jobs.get(String(jobId || "")));
+  }
+
+  function listJobs(sessionId) {
+    const safeId = sessionId ? sanitizeSessionId(sessionId) : "";
+    const list = [];
+    for (const job of jobs.values()) {
+      if (!safeId || job.sessionId === safeId) {
+        list.push(serializeJob(job));
+      }
+    }
+    list.sort((a, b) => b.createdAt - a.createdAt);
+    return list.slice(0, 50);
+  }
+
+  async function handleHealth(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "GET") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    const result = await checkHealth();
+    return sendJson(res, 200, result);
+  }
+
+  async function handleState(req, res) {
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    const method = (req.method || "GET").toUpperCase();
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+
+    if (method === "GET") {
+      const sessionId = sanitizeSessionId(parsedUrl.searchParams.get("sessionId") || "default");
+      const state = loadSessionState(sessionId);
+      return sendJson(res, 200, { ok: true, state });
+    }
+
+    if (method === "POST") {
+      try {
+        const body = await readJsonBody(req);
+        const sessionId = sanitizeSessionId(
+          body.sessionId || parsedUrl.searchParams.get("sessionId") || "default",
+        );
+        const saved = await enqueueSessionWrite(sessionId, (current) => ({
+          ...current,
+          viewport: body.viewport && typeof body.viewport === "object" ? body.viewport : current.viewport,
+          nodes: Array.isArray(body.nodes) ? body.nodes : current.nodes,
+          edges: Array.isArray(body.edges) ? body.edges : current.edges,
+          settings:
+            body.settings && typeof body.settings === "object"
+              ? { ...current.settings, ...body.settings }
+              : current.settings,
+        }));
+        return sendJson(res, 200, { ok: true, state: saved });
+      } catch (err) {
+        return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    return sendJson(res, 405, { ok: false, error: "仅支持 GET 或 POST 请求" });
+  }
+
+  async function handleUpload(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const sessionId = sanitizeSessionId(body.sessionId || "default");
+      let saved;
+      if (body.dataUrl) {
+        saved = saveDataUrlToAssets(sessionId, body.dataUrl, "upload");
+      } else if (body.path) {
+        saved = copyLocalImageToAssets(sessionId, body.path, "import");
+      } else {
+        return sendJson(res, 400, { ok: false, error: "请提供 dataUrl 或本地图片绝对路径" });
+      }
+      return sendJson(res, 200, { ok: true, ...saved });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  function handleFile(req, res) {
+    const sendText = (status, text) => {
+      res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(text);
+    };
+    if ((req.method || "GET").toUpperCase() !== "GET") return sendText(405, "仅支持 GET 请求");
+    if (!isAllowedOrigin(req)) return sendText(403, "拒绝跨站访问");
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    } catch {
+      return sendText(400, "请求地址无效");
+    }
+    const rawPath = parsedUrl.searchParams.get("path") || "";
+    const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+    if (!check.ok) return sendText(403, check.reason);
+    if (!existsSync(check.path)) return sendText(404, "图片文件不存在");
+    try {
+      const st = statSync(check.path);
+      if (!st.isFile()) return sendText(403, "目标不是有效文件");
+      res.writeHead(200, {
+        "Content-Type": check.mime,
+        "Content-Length": String(st.size),
+        "Cache-Control": "private, max-age=3600",
+      });
+      createReadStream(check.path).pipe(res);
+    } catch (err) {
+      return sendText(500, `读取图片失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleGenerate(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const { job } = startGenerateJob(body);
+      return sendJson(res, 202, { ok: true, job });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  function handleJob(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "GET") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const id = parsedUrl.searchParams.get("id") || "";
+    const job = getJob(id);
+    if (!job) return sendJson(res, 404, { ok: false, error: "未找到该任务" });
+    return sendJson(res, 200, { ok: true, job });
+  }
+
+  function handleJobs(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "GET") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const sessionId = parsedUrl.searchParams.get("sessionId") || "";
+    return sendJson(res, 200, { ok: true, jobs: listJobs(sessionId) });
+  }
+
+  async function handleJobCancel(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const id = body.id || parsedUrl.searchParams.get("id") || "";
+      const result = cancelJob(id);
+      return sendJson(res, result.ok ? 200 : 404, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  async function handleUpscale(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const { job } = startUpscaleJob(body);
+      return sendJson(res, 202, { ok: true, job });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  async function handleReveal(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const rawPath = body.path || parsedUrl.searchParams.get("path") || "";
+      const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+      if (!check.ok) return sendJson(res, 403, { ok: false, error: check.reason });
+      if (!existsSync(check.path)) return sendJson(res, 404, { ok: false, error: "图片文件不存在" });
+      const opened = await revealFn(check.path);
+      return sendJson(res, opened.ok ? 200 : 500, opened.ok ? { ok: true, path: check.path } : opened);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  async function handleSaveToWorkspace(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const check = isPathAllowedForRead(body.path || "", { baseDir, allowedRoots, registeredPaths });
+      if (!check.ok) return sendJson(res, 403, { ok: false, error: check.reason });
+      if (!existsSync(check.path)) return sendJson(res, 404, { ok: false, error: "源图片文件不存在" });
+      const targetDir = normalizeLocalPath(body.workspaceDir || "");
+      if (!targetDir) return sendJson(res, 400, { ok: false, error: "请提供有效的目标工作区目录绝对路径" });
+      mkdirSync(targetDir, { recursive: true });
+      const rawFileName = String(body.fileName || basename(check.path)).replace(/[\/\\:*?"<>|]/g, "_");
+      const ext = extname(check.path) || ".png";
+      const finalName = extname(rawFileName) ? rawFileName : `${rawFileName}${ext}`;
+      const destPath = join(targetDir, finalName);
+      copyFileSync(check.path, destPath);
+      return sendJson(res, 200, { ok: true, sourcePath: check.path, destPath });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  function getRoutes() {
+    return [
+      { kind: "exact", path: "/plugins/banana-canvas/health", handler: (req, res) => void handleHealth(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/state", handler: (req, res) => void handleState(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/upload", handler: (req, res) => void handleUpload(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/file", handler: (req, res) => void handleFile(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/generate", handler: (req, res) => void handleGenerate(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/job", handler: (req, res) => void handleJob(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/jobs", handler: (req, res) => void handleJobs(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/job/cancel", handler: (req, res) => void handleJobCancel(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/upscale", handler: (req, res) => void handleUpscale(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/reveal", handler: (req, res) => void handleReveal(req, res) },
+      {
+        kind: "exact",
+        path: "/plugins/banana-canvas/save-to-workspace",
+        handler: (req, res) => void handleSaveToWorkspace(req, res),
+      },
+    ];
+  }
+
+  function dispose() {
+    for (const [jobId, ctrl] of activeControllers.entries()) {
+      try {
+        ctrl.abort(new Error("插件卸载，中止任务"));
+      } catch {}
+      activeControllers.delete(jobId);
+    }
+    for (const [jobId, proc] of activeProcs.entries()) {
+      try {
+        proc.kill("SIGTERM");
+      } catch {}
+      activeProcs.delete(jobId);
+    }
+  }
+
+  return {
+    baseDir,
+    usageTracker,
+    loadSessionState,
+    enqueueSessionWrite,
+    saveDataUrlToAssets,
+    copyLocalImageToAssets,
+    checkHealth,
+    startGenerateJob,
+    startUpscaleJob,
+    cancelJob,
+    getJob,
+    listJobs,
+    getRoutes,
+    dispose,
+    handlers: {
+      handleHealth,
+      handleState,
+      handleUpload,
+      handleFile,
+      handleGenerate,
+      handleJob,
+      handleJobs,
+      handleJobCancel,
+      handleUpscale,
+      handleReveal,
+      handleSaveToWorkspace,
+    },
+  };
+}
+
+function safeCtxGet(ctx, key) {
+  try {
+    return ctx?.[key] ?? ctx?.get?.(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function mountRoutes(scope, webServer, runtime) {
+  if (!webServer || typeof webServer.register !== "function") return false;
+  const routes = runtime.getRoutes();
+  const registerAll = () => {
+    const disposers = routes.map((route) => webServer.register(route));
+    return () => {
+      for (const d of disposers) {
+        try {
+          if (typeof d === "function") d();
+          else d?.dispose?.();
+        } catch {}
+      }
+    };
+  };
+  if (typeof scope?.effect === "function") {
+    scope.effect(registerAll);
+  } else {
+    registerAll();
+  }
+  return true;
+}
+
+export function apply(ctx, config = {}) {
+  if (config?.enabled === false) return;
+
+  const runtime = createBananaCanvasRuntime({
+    gflowBin: config?.gflowBin || DEFAULT_GFLOW_BIN,
+    defaultProjectId: config?.defaultProjectId ?? DEFAULT_PROJECT_ID,
+  });
+
+  if (typeof ctx?.effect === "function") {
+    ctx.effect(() => () => runtime.dispose());
+  }
+
+  let routesMounted = false;
+  const directWs = safeCtxGet(ctx, "webServer");
+  if (directWs) {
+    routesMounted = mountRoutes(ctx, directWs, runtime);
+  }
+  if (!routesMounted && typeof ctx?.inject === "function") {
+    ctx.inject(["webServer"], (sub) => {
+      if (routesMounted) return;
+      const ws = safeCtxGet(sub, "webServer");
+      if (ws) routesMounted = mountRoutes(sub, ws, runtime);
+    });
+  }
+
+  const commandsSvc = safeCtxGet(ctx, "commands");
+  if (commandsSvc && typeof commandsSvc.register === "function") {
+    try {
+      const disposeCmd = commandsSvc.register({
+        name: "canvas",
+        description: "打开 Banana 无限画布，或直接生图（/canvas gen <提示词> | /canvas status）",
+        input: { hint: "[留空提示入口 | gen <提示词> | status]" },
+        handler: async (invocation) => {
+          const raw = String(invocation?.rawInput ?? invocation?.input ?? "").trim();
+          const sessionId = sanitizeSessionId(
+            invocation?.session?.id ??
+              invocation?.session?.sessionId ??
+              invocation?.sessionId ??
+              "default",
+          );
+
+          if (!raw) {
+            return [
+              "请点击右侧栏 **「Banana 画布」** 页签，或点击会话顶部操作栏的 **「🍌 画布」** 按钮展开无限画布。",
+              "- `/canvas gen <提示词>`：直接调用本机 Nano Banana 3 生图并自动贴入当前画布",
+              "- `/canvas status`：查看当前会话画布的节点数、连线数与运行中任务",
+            ].join("\n");
+          }
+
+          if (/^status$/i.test(raw)) {
+            const state = runtime.loadSessionState(sessionId);
+            const activeJobs = runtime
+              .listJobs(sessionId)
+              .filter((j) => j.status === "queued" || j.status === "running");
+            const refCount = state.nodes.filter((n) => Boolean(n.isRef)).length;
+            const health = await runtime.checkHealth();
+            const p = health.providers || {};
+            const u = health.usage || { gflow: 0, "gemini-web": 0, localai: 0, gflowLimit: DEFAULT_GFLOW_DAILY_LIMIT };
+            return [
+              `**Banana 画布状态（会话：${sessionId}）**`,
+              `- 画布图像节点：${state.nodes.length} 张`,
+              `- 血缘与参考连线：${state.edges.length} 条`,
+              `- 已标记参考图：${refCount} 张`,
+              `- 运行中生图任务：${activeJobs.length} 个`,
+              `- 通道状态：GFlow ${p.gflow?.ok ? "✅ 在线" : "⚠️ 离线"}（今日 ${u.gflow}/${u.gflowLimit}）｜Gemini 网页端 ${p.geminiWeb?.ok ? "✅ 在线" : "⚠️ 离线"}（今日 ${u["gemini-web"] || 0}）｜本地 LocalAI ${p.localai?.ok ? "✅ 就绪" : "⚠️ 未就绪"}（今日 ${u.localai || 0}）`,
+            ].join("\n");
+          }
+
+          const genMatch = raw.match(/^gen\s+([\s\S]+)$/i);
+          if (genMatch) {
+            const promptText = genMatch[1].trim();
+            const state = runtime.loadSessionState(sessionId);
+            const { promise } = runtime.startGenerateJob({
+              sessionId,
+              mode: "t2i",
+              provider: state.settings?.provider || "auto",
+              localaiPreset: state.settings?.localaiPreset || "qwen21",
+              prompt: promptText,
+              model: state.settings?.model || "nano3",
+              aspect: state.settings?.aspect || "1:1",
+              count: 1,
+              thinkingLevel: state.settings?.thinkingLevel || "",
+              projectId: state.settings?.projectId ?? DEFAULT_PROJECT_ID,
+            });
+            const result = await promise;
+            if (result.status !== "completed" || !result.outputs?.length) {
+              return `Nano Banana 3 生图未完成：${result.error || result.status}`;
+            }
+            const first = result.outputs[0];
+            const dimStr = first.width && first.height ? `${first.width}×${first.height}` : "原始分辨率";
+            const sec = (result.elapsedMs / 1000).toFixed(1);
+            return [
+              `已通过 **Nano Banana 3** 生成图片并自动贴入当前会话画布（耗时 ${sec} 秒，${dimStr}）：`,
+              `- 本地路径：\`${first.path}\``,
+              first.mediaName ? `- Flow 媒体编号：\`${first.mediaName}\`` : "",
+            ]
+              .filter(Boolean)
+              .join("\n");
+          }
+
+          return "未识别的 `/canvas` 子命令。可用：`/canvas`、`/canvas gen <提示词>`、`/canvas status`。";
+        },
+      });
+      if (typeof ctx?.effect === "function") {
+        ctx.effect(() => () => {
+          if (typeof disposeCmd === "function") disposeCmd();
+          else disposeCmd?.dispose?.();
+        });
+      }
+    } catch {}
+  }
+}
+
+export default { name, inject, apply };

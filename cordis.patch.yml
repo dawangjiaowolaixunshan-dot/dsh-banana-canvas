@@ -1,0 +1,6 @@
+# dsh-banana-canvas bundle patch
+- insert:
+    - id: banana-canvas
+      name: "dsh-banana-canvas"
+      config:
+        enabled: true

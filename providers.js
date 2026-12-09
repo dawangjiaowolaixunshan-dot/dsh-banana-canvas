@@ -1,0 +1,1389 @@
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, extname, join, resolve } from "node:path";
+
+export const DEFAULT_BROWSEROS_MCP_URL =
+  process.env.DSH_BANANA_BROWSEROS_MCP_URL || "http://127.0.0.1:9010/mcp";
+export const DEFAULT_LOCALAI_BROKER_PATH =
+  process.env.DSH_BANANA_LOCALAI_BROKER || "/Users/leidai/LocalAI/tools/media/media_broker.py";
+export const DEFAULT_LOCALAI_INBOX_DIR =
+  process.env.DSH_BANANA_LOCALAI_INBOX || "/Users/leidai/LocalAI/assets/image-lab/inbox";
+export const DEFAULT_LOCALAI_OUTPUTS_DIR =
+  process.env.DSH_BANANA_LOCALAI_OUTPUTS || "/Users/leidai/LocalAI/assets/image-lab/outputs";
+export const DEFAULT_GFLOW_DAILY_LIMIT = 60;
+
+export const SUPPORTED_PROVIDERS = ["auto", "gflow", "gemini-web", "localai"];
+export const LOCALAI_PRESETS = ["qwen21", "noctq", "edit21", "noctq-edit"];
+
+export const LOCALAI_ASPECT_DIMENSIONS = {
+  "1:1": { width: 1024, height: 1024 },
+  "16:9": { width: 1344, height: 768 },
+  "9:16": { width: 768, height: 1344 },
+  "4:3": { width: 1152, height: 896 },
+  "3:4": { width: 896, height: 1152 },
+};
+
+const RESULT_BEGIN = "<<<DBC_GEMINI_RESULT_BEGIN>>>";
+const RESULT_END = "<<<DBC_GEMINI_RESULT_END>>>";
+
+const MIME_TO_EXT = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+
+export function formatLocalDateKey(date = new Date()) {
+  const d = date instanceof Date ? date : new Date(date);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+export function normalizeProvider(raw) {
+  const s = String(raw || "auto").trim().toLowerCase();
+  if (s === "gemini" || s === "web" || s === "gemini_web") return "gemini-web";
+  if (s === "local" || s === "local-ai") return "localai";
+  return SUPPORTED_PROVIDERS.includes(s) ? s : "auto";
+}
+
+export function normalizeLocalAiPreset(raw, hasInput = false) {
+  const s = String(raw || "qwen21").trim().toLowerCase();
+  if (hasInput) {
+    if (s === "noctq" || s === "noctq-edit") return "noctq-edit";
+    return "edit21";
+  }
+  if (s === "noctq" || s === "noctq-edit") return "noctq";
+  return "qwen21";
+}
+
+export function getLocalAiDimensions(aspect = "1:1") {
+  const key = String(aspect || "1:1").trim();
+  return LOCALAI_ASPECT_DIMENSIONS[key] || LOCALAI_ASPECT_DIMENSIONS["1:1"];
+}
+
+function createAbortError(message = "任务已取消") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+function sleepWithAbort(ms, signal) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    if (signal?.aborted) {
+      rejectPromise(signal.reason instanceof Error ? signal.reason : createAbortError());
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolvePromise();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      rejectPromise(signal.reason instanceof Error ? signal.reason : createAbortError());
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+// ============================================================================
+// 1. 每日用量统计与限额管理（UsageTracker）
+// ============================================================================
+
+export class UsageTracker {
+  constructor({ baseDir, gflowDailyLimit = DEFAULT_GFLOW_DAILY_LIMIT, nowFn = () => new Date() } = {}) {
+    if (!baseDir) throw new Error("UsageTracker 缺少 baseDir 参数");
+    this.baseDir = baseDir;
+    this.filePath = join(baseDir, "usage.json");
+    this.gflowDailyLimit =
+      Number.isFinite(Number(gflowDailyLimit)) && Number(gflowDailyLimit) > 0
+        ? Math.floor(Number(gflowDailyLimit))
+        : DEFAULT_GFLOW_DAILY_LIMIT;
+    this.nowFn = nowFn;
+  }
+
+  _createEmpty(dateKey) {
+    return {
+      date: dateKey,
+      counts: {
+        gflow: 0,
+        "gemini-web": 0,
+        localai: 0,
+      },
+      updatedAt: Date.now(),
+    };
+  }
+
+  _loadRaw() {
+    const today = formatLocalDateKey(this.nowFn());
+    if (!existsSync(this.filePath)) {
+      return this._createEmpty(today);
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
+      if (!parsed || parsed.date !== today) {
+        return this._createEmpty(today);
+      }
+      const counts = parsed.counts || {};
+      return {
+        date: today,
+        counts: {
+          gflow: Math.max(0, Number(counts.gflow) || 0),
+          "gemini-web": Math.max(0, Number(counts["gemini-web"]) || 0),
+          localai: Math.max(0, Number(counts.localai) || 0),
+        },
+        updatedAt: Number(parsed.updatedAt) || Date.now(),
+      };
+    } catch {
+      return this._createEmpty(today);
+    }
+  }
+
+  _saveRaw(record) {
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
+    writeFileSync(tmpPath, JSON.stringify(record, null, 2), "utf8");
+    renameSync(tmpPath, this.filePath);
+  }
+
+  getTodayUsage() {
+    const rec = this._loadRaw();
+    const gflowCount = rec.counts.gflow;
+    const geminiWebCount = rec.counts["gemini-web"];
+    const localaiCount = rec.counts.localai;
+    return {
+      date: rec.date,
+      gflow: gflowCount,
+      "gemini-web": geminiWebCount,
+      geminiWeb: geminiWebCount,
+      localai: localaiCount,
+      gflowLimit: this.gflowDailyLimit,
+      gflowRemaining: Math.max(0, this.gflowDailyLimit - gflowCount),
+      gflowLimitReached: gflowCount >= this.gflowDailyLimit,
+      total: gflowCount + geminiWebCount + localaiCount,
+      updatedAt: rec.updatedAt,
+    };
+  }
+
+  recordUsage(provider, imageCount = 1) {
+    const key = normalizeProvider(provider);
+    const inc = Math.max(0, Number.parseInt(String(imageCount ?? 1), 10) || 0);
+    const rec = this._loadRaw();
+    if (key === "gflow" || key === "gemini-web" || key === "localai") {
+      rec.counts[key] = (rec.counts[key] || 0) + inc;
+    }
+    rec.updatedAt = Date.now();
+    this._saveRaw(rec);
+    return this.getTodayUsage();
+  }
+
+  isGflowDailyLimitReached() {
+    return this.getTodayUsage().gflow >= this.gflowDailyLimit;
+  }
+}
+
+// ============================================================================
+// 2. GFlow 限流/配额耗尽精准检测
+// ============================================================================
+
+const QUOTA_ERROR_PATTERNS = [
+  /\b429\b/i,
+  /too\s+many\s+requests/i,
+  /rate[\s_-]*limit/i,
+  /daily[\s_-]*(?:limit|quota|cap)/i,
+  /quota[\s_-]*exceeded/i,
+  /exceeded\s+(?:your\s+)?(?:current\s+)?quota/i,
+  /insufficient[\s_-]*credits?/i,
+  /out\s+of\s+credits?/i,
+  /no\s+credits?\s+(?:left|remaining)/i,
+  /limit[\s_-]*reached/i,
+  /usage[\s_-]*limit/i,
+  /resource[\s_-]*exhausted/i,
+  /reached\s+(?:your|the)\s+(?:daily\s+)?limit/i,
+  /配额(?:耗尽|已满|不足|超限|用完)/,
+  /日配额|每日限额|今日额度|日上限/,
+  /额度(?:不足|耗尽|已满|已用完|超限)/,
+  /积分不足|余额不足/,
+  /限流|频率限制|请求过于频繁/,
+  /达到(?:每日|今日)?上限|超出(?:每日)?限额/,
+];
+
+export function isQuotaExhaustedError(errorText) {
+  const text = String(errorText || "").trim();
+  if (!text) return false;
+  return QUOTA_ERROR_PATTERNS.some((re) => re.test(text));
+}
+
+// ============================================================================
+// 3. BrowserOS neo MCP 客户端 & Gemini 网页端生图通道
+// ============================================================================
+
+export function parseMcpResponseBody(rawText, contentType = "") {
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed) return null;
+  if (!String(contentType).includes("text/event-stream") && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      // 回退到 SSE 解析
+    }
+  }
+  const lines = trimmed.split(/\r?\n/);
+  const payloads = [];
+  let dataBuf = [];
+  const flush = () => {
+    if (dataBuf.length === 0) return;
+    const joined = dataBuf.join("\n").trim();
+    dataBuf = [];
+    if (!joined) return;
+    try {
+      payloads.push(JSON.parse(joined));
+    } catch {
+      // 忽略非 JSON 心跳数据
+    }
+  };
+  for (const line of lines) {
+    if (line.startsWith("data:")) {
+      dataBuf.push(line.slice(5).trimStart());
+    } else if (line.trim() === "") {
+      flush();
+    }
+  }
+  flush();
+  if (payloads.length === 0) return null;
+  for (let i = payloads.length - 1; i >= 0; i--) {
+    if (payloads[i] && (payloads[i].result !== undefined || payloads[i].error !== undefined)) {
+      return payloads[i];
+    }
+  }
+  return payloads[payloads.length - 1];
+}
+
+export function extractMarkedJsonFromRunResult(toolResult) {
+  const texts = [];
+  if (Array.isArray(toolResult?.content)) {
+    for (const item of toolResult.content) {
+      if (item && typeof item.text === "string") texts.push(item.text);
+    }
+  } else if (typeof toolResult === "string") {
+    texts.push(toolResult);
+  }
+  const joined = texts.join("\n");
+  const start = joined.indexOf(RESULT_BEGIN);
+  if (start !== -1) {
+    const end = joined.indexOf(RESULT_END, start + RESULT_BEGIN.length);
+    if (end !== -1) {
+      const rawJson = joined.slice(start + RESULT_BEGIN.length, end);
+      try {
+        return { parsed: JSON.parse(rawJson), rawText: joined };
+      } catch {
+        try {
+          const unescaped = JSON.parse(`"${rawJson.replace(/^"|"$/g, "")}"`);
+          return { parsed: JSON.parse(unescaped), rawText: joined };
+        } catch {}
+      }
+    }
+  }
+  if (toolResult?.structuredContent && typeof toolResult.structuredContent === "object") {
+    return { parsed: toolResult.structuredContent, rawText: joined };
+  }
+  return { parsed: null, rawText: joined };
+}
+
+export class BrowserOsMcpClient {
+  constructor({ serverUrl = DEFAULT_BROWSEROS_MCP_URL, fetchImpl = globalThis.fetch } = {}) {
+    this.serverUrl = serverUrl || DEFAULT_BROWSEROS_MCP_URL;
+    this.fetchImpl = fetchImpl;
+    this.sessionId = "";
+    this.reqId = 0;
+  }
+
+  async _postJsonRpc(payload, { signal, timeoutMs = 45_000, expectResponse = true } = {}) {
+    if (typeof this.fetchImpl !== "function") {
+      throw new Error("当前运行环境缺少 fetch 实现，无法连接 BrowserOS neo MCP");
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error(`BrowserOS MCP 请求超时（${timeoutMs}ms）`)),
+      timeoutMs,
+    );
+    const onOuterAbort = () => controller.abort(signal?.reason ?? createAbortError());
+    if (signal) {
+      if (signal.aborted) {
+        clearTimeout(timer);
+        throw signal.reason instanceof Error ? signal.reason : createAbortError();
+      }
+      signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    try {
+      const headers = {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      };
+      if (this.sessionId) {
+        headers["mcp-session-id"] = this.sessionId;
+      }
+      const res = await this.fetchImpl(this.serverUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      const returnedSid = res.headers?.get?.("mcp-session-id");
+      if (returnedSid) this.sessionId = returnedSid;
+      const contentType = String(res.headers?.get?.("content-type") || "");
+      const rawText = await res.text();
+      if (!res.ok) {
+        const err = new Error(`BrowserOS MCP HTTP ${res.status}：${rawText.slice(0, 240)}`);
+        err.status = res.status;
+        throw err;
+      }
+      if (!expectResponse || res.status === 202 || res.status === 204) {
+        return null;
+      }
+      const parsed = parseMcpResponseBody(rawText, contentType);
+      if (parsed?.error) {
+        throw new Error(`BrowserOS MCP 错误：${parsed.error.message || JSON.stringify(parsed.error)}`);
+      }
+      return parsed?.result ?? null;
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onOuterAbort);
+    }
+  }
+
+  async initialize({ signal, timeoutMs = 8_000 } = {}) {
+    this.sessionId = "";
+    const result = await this._postJsonRpc(
+      {
+        jsonrpc: "2.0",
+        id: ++this.reqId,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-03-26",
+          capabilities: {},
+          clientInfo: { name: "dsh-banana-canvas", version: "1.1.0" },
+        },
+      },
+      { signal, timeoutMs },
+    );
+    try {
+      await this._postJsonRpc(
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { signal, timeoutMs: Math.min(timeoutMs, 3_000), expectResponse: false },
+      );
+    } catch {
+      // 忽略服务未响应 initialized 通知的情况
+    }
+    return result;
+  }
+
+  async callTool(name, args = {}, { signal, timeoutMs = 50_000 } = {}) {
+    if (!this.sessionId) {
+      await this.initialize({ signal });
+    }
+    const invoke = () =>
+      this._postJsonRpc(
+        {
+          jsonrpc: "2.0",
+          id: ++this.reqId,
+          method: "tools/call",
+          params: { name, arguments: args },
+        },
+        { signal, timeoutMs },
+      );
+
+    try {
+      const res = await invoke();
+      if (res?.isError) {
+        const text = Array.isArray(res.content)
+          ? res.content.map((c) => c?.text || "").join("\n")
+          : JSON.stringify(res);
+        throw new Error(text || `BrowserOS 工具 ${name} 执行失败`);
+      }
+      return res;
+    } catch (err) {
+      if (err?.status === 404) {
+        await this.initialize({ signal });
+        const retryRes = await invoke();
+        if (retryRes?.isError) {
+          const text = Array.isArray(retryRes.content)
+            ? retryRes.content.map((c) => c?.text || "").join("\n")
+            : JSON.stringify(retryRes);
+          throw new Error(text || `BrowserOS 工具 ${name} 执行失败`);
+        }
+        return retryRes;
+      }
+      throw err;
+    }
+  }
+
+  async runScript(code, { timeout = 42_000, maxChars = 140_000, signal } = {}) {
+    const safeTimeout = Math.max(5_000, Math.min(45_000, Number(timeout) || 42_000));
+    const res = await this.callTool(
+      "run",
+      { code, timeout: safeTimeout, maxChars },
+      { signal, timeoutMs: safeTimeout + 12_000 },
+    );
+    const { parsed, rawText } = extractMarkedJsonFromRunResult(res);
+    if (parsed) return parsed;
+    const outIdMatch =
+      rawText.match(/"id"\s*:\s*"([a-zA-Z0-9_-]{8,})"/) ||
+      rawText.match(/outputId[=:\s"]+([a-zA-Z0-9_-]{8,})/);
+    if (outIdMatch) {
+      const fullText = await this.readFullOutput(outIdMatch[1], { signal });
+      const recovered = extractMarkedJsonFromRunResult(fullText);
+      if (recovered.parsed) return recovered.parsed;
+    }
+    throw new Error(`无法解析 Gemini 网页端脚本返回结果：${rawText.slice(0, 280)}`);
+  }
+
+  async readFullOutput(outputId, { signal } = {}) {
+    let acc = "";
+    let offset = 0;
+    for (let i = 0; i < 20; i++) {
+      const res = await this.callTool(
+        "read_output",
+        { outputId, part: "return", offset },
+        { signal, timeoutMs: 15_000 },
+      );
+      const chunk = Array.isArray(res?.content) ? res.content.map((c) => c?.text || "").join("") : "";
+      if (!chunk) break;
+      acc += chunk;
+      const nextMatch = chunk.match(/nextOffset[=:\s"]+([0-9]+)/);
+      if (!nextMatch) break;
+      const next = Number(nextMatch[1]);
+      if (!Number.isFinite(next) || next <= offset) break;
+      offset = next;
+    }
+    return acc;
+  }
+}
+
+export async function probeGeminiWeb({
+  serverUrl = DEFAULT_BROWSEROS_MCP_URL,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 3_000,
+  signal,
+} = {}) {
+  const startedAt = Date.now();
+  const client = new BrowserOsMcpClient({ serverUrl, fetchImpl });
+  try {
+    await client.initialize({ signal, timeoutMs });
+    return {
+      ok: true,
+      url: serverUrl,
+      latencyMs: Date.now() - startedAt,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      url: serverUrl,
+      latencyMs: Date.now() - startedAt,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function formatGeminiWebPrompt(prompt, aspect = "1:1", hasRefs = false) {
+  const clean = String(prompt || "").trim();
+  if (!clean) return "";
+  if (hasRefs) return clean;
+  const hasExplicitDrawIntent =
+    /(?:生成(?:一张|一幅)?(?:高质量)?图片|画一张|绘制|帮我画|出图|generate\s+(?:an?\s+)?image|create\s+(?:an?\s+)?image|draw\s+)/i.test(
+      clean,
+    );
+  if (hasExplicitDrawIntent) return clean;
+  return `请直接生成一张高质量图片（画幅 ${aspect}），直接输出图片结果：${clean}`;
+}
+
+function buildGeminiStage1Code({ promptText, refPaths }) {
+  const cfgJson = JSON.stringify({
+    promptText: String(promptText || ""),
+    refPaths: Array.isArray(refPaths) ? refPaths : [],
+    resultBegin: RESULT_BEGIN,
+    resultEnd: RESULT_END,
+  });
+
+  const fn = function (CFG) {
+    return (async () => {
+      const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
+      const findRef = (snapText, predicates) => {
+        const lines = String(snapText || "").split("\n");
+        for (const pred of predicates) {
+          for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line.includes("[ref=e")) continue;
+            if (!pred(line)) continue;
+            const m = line.match(/\[ref=(e\d+)\]/);
+            if (m) return { ref: m[1], line };
+          }
+        }
+        return null;
+      };
+      const isRoleWith = (role, ...parts) => (line) => {
+        const lower = line.toLowerCase();
+        return lower.includes("- " + role.toLowerCase()) && parts.every((p) => lower.includes(String(p).toLowerCase()));
+      };
+      const isExactButton = (label) => (line) => line.includes('- button "' + label + '"');
+
+      const page = await browser.open("https://gemini.google.com/app");
+      const closeSafely = async () => {
+        try {
+          await page.close();
+        } catch {}
+      };
+
+      const info0 = await page.info();
+      const url0 = String(info0?.url || "");
+      if (/accounts\.google\.com|signin|ServiceLogin|challenge|captcha|recaptcha/i.test(url0)) {
+        await closeSafely();
+        return pack({
+          ok: false,
+          blocked: true,
+          reason: "Gemini 网页端需要登录或触发人机校验，请先在 BrowserOS neo 中手动完成登录/校验后重试。",
+        });
+      }
+
+      const ready = await page.waitForSelector(
+        'button[aria-label="上传和工具"], button[aria-label*="上传和工具"], button[aria-label*="Upload"]',
+        { timeout: 18000 },
+      );
+
+      const gateCheck = await page.evaluateInPage(() => {
+        const text = (document.body?.innerText || "").slice(0, 4000);
+        const href = location.href || "";
+        const loginBlocked =
+          /accounts\.google\.com|signin|ServiceLogin/i.test(href) ||
+          /(请登录|登录以继续|Sign in to continue|Verify it's you)/i.test(text);
+        const captchaBlocked =
+          Boolean(document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], #captcha')) ||
+          /(人机身份验证|验证您是真人|I'm not a robot|unusual traffic)/i.test(text);
+        return { loginBlocked, captchaBlocked, href };
+      });
+      const gv = gateCheck?.value ?? gateCheck;
+      if (gv?.loginBlocked || gv?.captchaBlocked) {
+        await closeSafely();
+        return pack({
+          ok: false,
+          blocked: true,
+          reason: gv.captchaBlocked
+            ? "Gemini 网页端触发人机校验，已安全中止，请在 BrowserOS neo 手动处理后重试。"
+            : "Gemini 网页端登录状态已失效，已安全中止，请在 BrowserOS neo 重新登录后重试。",
+        });
+      }
+
+      let snap = await page.snapshot({ mode: "interactive" });
+      if (!ready?.matched && !findRef(snap.text, [isRoleWith("textbox")])) {
+        await closeSafely();
+        return pack({
+          ok: false,
+          blocked: true,
+          reason: "Gemini 网页端界面未就绪，请确认 BrowserOS neo 已登录 Gemini 后重试。",
+        });
+      }
+
+      // 优先开启临时对话，避免污染历史会话列表
+      const tempBtn = findRef(snap.text, [
+        isExactButton("开启临时对话"),
+        isRoleWith("button", "开启临时对话"),
+        isRoleWith("button", "Temporary chat"),
+      ]);
+      if (tempBtn) {
+        await page.click(tempBtn.ref);
+        await page.waitForTime(350);
+        snap = await page.snapshot({ mode: "interactive" });
+      }
+
+      // 如有参考图，通过 CDP 静默注入文件输入框
+      if (Array.isArray(CFG.refPaths) && CFG.refPaths.length > 0) {
+        const selectors = ['input[type="file"][accept*="image"]', 'input[type="file"]'];
+        const findInputNodeId = async () => {
+          const doc = await page.cdp("DOM.getDocument", JSON.stringify({ depth: -1, pierce: true }));
+          const rootNodeId = doc?.root?.nodeId;
+          if (!rootNodeId) return 0;
+          for (const sel of selectors) {
+            const q = await page.cdp("DOM.querySelector", JSON.stringify({ nodeId: rootNodeId, selector: sel }));
+            if (q && q.nodeId) return q.nodeId;
+          }
+          return 0;
+        };
+
+        let targetNodeId = await findInputNodeId();
+        if (!targetNodeId) {
+          const toolsBtn = findRef(snap.text, [
+            isExactButton("上传和工具"),
+            isRoleWith("button", "上传和工具"),
+            isRoleWith("button", "Upload"),
+          ]);
+          if (toolsBtn) {
+            await page.click(toolsBtn.ref);
+            await page.waitForTime(350);
+            await page.press("Escape");
+            await page.waitForTime(250);
+            targetNodeId = await findInputNodeId();
+          }
+        }
+        if (!targetNodeId) {
+          await closeSafely();
+          return pack({ ok: false, reason: "未找到 Gemini 网页端图片上传控件，请刷新后重试。" });
+        }
+
+        await page.cdp("DOM.setFileInputFiles", JSON.stringify({ nodeId: targetNodeId, files: CFG.refPaths }));
+        for (let w = 0; w < 20; w++) {
+          await page.waitForTime(450);
+          const upRes = await page.evaluateInPage(() => {
+            const busy = document.querySelector(
+              'mat-progress-spinner, [role="progressbar"], .file-upload-spinner, .uploading',
+            );
+            return Boolean(busy && busy.offsetParent !== null);
+          });
+          if (!upRes?.value) break;
+        }
+        await page.waitForTime(800);
+        snap = await page.snapshot({ mode: "interactive" });
+      }
+
+      const baselineRes = await page.evaluateInPage(() => {
+        const responses = document.querySelectorAll("model-response, message-content");
+        const imgs = Array.from(document.querySelectorAll("model-response img, message-content img")).filter(
+          (img) => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256,
+        );
+        return {
+          baselineResponseCount: responses.length,
+          baselineImgCount: imgs.length,
+        };
+      });
+      const baseVal = baselineRes?.value ?? { baselineResponseCount: 0, baselineImgCount: 0 };
+
+      const inputRef = findRef(snap.text, [
+        isRoleWith("textbox", "为 Gemini 输入提示"),
+        isRoleWith("textbox", "Enter a prompt"),
+        isRoleWith("textbox"),
+      ]);
+      if (!inputRef) {
+        await closeSafely();
+        return pack({ ok: false, reason: "未找到 Gemini 网页端主输入框。" });
+      }
+
+      await page.click(inputRef.ref);
+      await page.waitForTime(120);
+      await page.insertText(CFG.promptText);
+      await page.waitForTime(250);
+      snap = await page.snapshot({ mode: "interactive" });
+
+      const sendBtn = findRef(snap.text, [
+        isExactButton("发送"),
+        isExactButton("Send message"),
+        isExactButton("Send"),
+        isRoleWith("button", "发送"),
+        isRoleWith("button", "Send"),
+      ]);
+      if (!sendBtn) {
+        await closeSafely();
+        return pack({ ok: false, reason: "已填入提示词但未找到发送按钮。" });
+      }
+
+      await page.click(sendBtn.ref);
+      await page.waitForTime(600);
+
+      return pack({
+        ok: true,
+        pageId: page.id,
+        baselineImgCount: Number(baseVal.baselineImgCount || 0),
+        baselineResponseCount: Number(baseVal.baselineResponseCount || 0),
+      });
+    })();
+  };
+
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+function buildGeminiStage2PollCode({ pageId, baselineImgCount, baselineResponseCount, maxPollMs = 30_000 }) {
+  const cfgJson = JSON.stringify({
+    pageId,
+    baselineImgCount,
+    baselineResponseCount,
+    maxPollMs,
+    resultBegin: RESULT_BEGIN,
+    resultEnd: RESULT_END,
+  });
+
+  const fn = function (CFG) {
+    return (async () => {
+      const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
+      const page = await browser.page(CFG.pageId);
+      const deadline = Date.now() + CFG.maxPollMs;
+
+      while (Date.now() < deadline) {
+        const check = await page.evaluateInPage((base) => {
+          const href = location.href || "";
+          const bodyText = (document.body?.innerText || "").slice(0, 6000);
+          if (/accounts\.google\.com|signin|ServiceLogin/i.test(href)) {
+            return { state: "blocked", reason: "Gemini 网页端登录状态已失效。" };
+          }
+          if (
+            document.querySelector('iframe[src*="recaptcha"], iframe[src*="turnstile"], #captcha') ||
+            /(人机身份验证|验证您是真人|I'm not a robot|unusual traffic)/i.test(bodyText)
+          ) {
+            return { state: "blocked", reason: "Gemini 网页端触发人机校验，已中止生成。" };
+          }
+          const stopBtn = document.querySelector('button[aria-label*="停止"], button[aria-label*="Stop"]');
+          const generating = Boolean(stopBtn && stopBtn.offsetParent !== null && !stopBtn.disabled);
+
+          const responses = Array.from(document.querySelectorAll("model-response"));
+          const latestResponse = responses.length > 0 ? responses[responses.length - 1] : null;
+          const latestText = latestResponse ? (latestResponse.innerText || "") : "";
+          if (
+            !generating &&
+            /(已达到.*上限|达到.*限制|无法生成图片|请求过于频繁|reached your.*limit|cannot generate images|too many requests)/i.test(
+              latestText,
+            )
+          ) {
+            return { state: "blocked", reason: `Gemini 网页端返回限制提示：${latestText.trim().slice(0, 140)}` };
+          }
+
+          const scope = latestResponse || document;
+          const bigImgs = Array.from(scope.querySelectorAll("img")).filter(
+            (img) => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256,
+          );
+          const allBigImgs = Array.from(document.querySelectorAll("model-response img, message-content img")).filter(
+            (img) => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256,
+          );
+
+          const hasNewImage = bigImgs.length > 0 && allBigImgs.length > base.baselineImgCount;
+          if (!generating && hasNewImage) {
+            return {
+              state: "ready",
+              imageCount: bigImgs.length,
+              width: bigImgs[bigImgs.length - 1].naturalWidth,
+              height: bigImgs[bigImgs.length - 1].naturalHeight,
+            };
+          }
+          return { state: "pending", generating, imgCount: allBigImgs.length };
+        }, { baselineImgCount: CFG.baselineImgCount, baselineResponseCount: CFG.baselineResponseCount });
+
+        const val = check?.value ?? check;
+        if (val?.state === "ready") {
+          return pack({ ok: true, ready: true, width: val.width || 0, height: val.height || 0 });
+        }
+        if (val?.state === "blocked") {
+          return pack({ ok: false, blocked: true, reason: val.reason || "Gemini 网页端中断" });
+        }
+        await page.waitForTime(1500);
+      }
+
+      return pack({ ok: true, ready: false });
+    })();
+  };
+
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+function buildGeminiStage3ExtractCode({ pageId }) {
+  const cfgJson = JSON.stringify({
+    pageId,
+    resultBegin: RESULT_BEGIN,
+    resultEnd: RESULT_END,
+  });
+
+  const fn = function (CFG) {
+    return (async () => {
+      const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
+      const page = await browser.page(CFG.pageId);
+
+      const extracted = await page.evaluateInPage(async () => {
+        const responses = Array.from(document.querySelectorAll("model-response"));
+        const scope = responses.length > 0 ? responses[responses.length - 1] : document;
+        let imgs = Array.from(scope.querySelectorAll("img")).filter(
+          (img) => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256,
+        );
+        if (imgs.length === 0) {
+          imgs = Array.from(document.querySelectorAll("img")).filter(
+            (img) => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256,
+          );
+        }
+        const img = imgs[imgs.length - 1];
+        if (!img) return { ok: false, reason: "未在 Gemini 回复中找到已加载的大图" };
+
+        const width = img.naturalWidth || img.width || 0;
+        const height = img.naturalHeight || img.height || 0;
+        const src = img.currentSrc || img.src || "";
+
+        // 优先 fetch(img.src) 获取无损原图字节
+        if (src) {
+          try {
+            const resp = await fetch(src, { credentials: "include" });
+            if (resp.ok) {
+              const blob = await resp.blob();
+              const mimeType = blob.type || "image/png";
+              const dataUrl = await new Promise((resolvePromise, rejectPromise) => {
+                const reader = new FileReader();
+                reader.onload = () => resolvePromise(String(reader.result || ""));
+                reader.onerror = () => rejectPromise(new Error("FileReader 失败"));
+                reader.readAsDataURL(blob);
+              });
+              const comma = dataUrl.indexOf(",");
+              if (comma > 0) {
+                return {
+                  ok: true,
+                  method: "fetch",
+                  mimeType,
+                  width,
+                  height,
+                  dataBase64: dataUrl.slice(comma + 1),
+                };
+              }
+            }
+          } catch {}
+        }
+
+        // 跨域回退：尝试 canvas.drawImage
+        try {
+          const cvs = document.createElement("canvas");
+          cvs.width = width;
+          cvs.height = height;
+          const ctx = cvs.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+          const dataUrl = cvs.toDataURL("image/png");
+          const comma = dataUrl.indexOf(",");
+          if (comma > 0) {
+            return {
+              ok: true,
+              method: "canvas",
+              mimeType: "image/png",
+              width,
+              height,
+              dataBase64: dataUrl.slice(comma + 1),
+            };
+          }
+        } catch {}
+
+        img.scrollIntoView({ block: "center", inline: "center" });
+        const rect = img.getBoundingClientRect();
+        return {
+          ok: false,
+          needScreenshot: true,
+          rect: {
+            x: Math.max(0, Math.round(rect.left)),
+            y: Math.max(0, Math.round(rect.top)),
+            width: Math.max(1, Math.round(rect.width)),
+            height: Math.max(1, Math.round(rect.height)),
+          },
+          naturalWidth: width,
+          naturalHeight: height,
+        };
+      });
+
+      const val = extracted?.value ?? extracted;
+      if (val?.ok && val.dataBase64) {
+        return pack(val);
+      }
+
+      // 兜底：使用 page.screenshot 截取图片元素区域
+      if (val?.needScreenshot && typeof page.screenshot === "function") {
+        try {
+          const shot = await page.screenshot({
+            clip: val.rect,
+            type: "png",
+          });
+          const b64 = typeof shot === "string" ? shot : shot?.data || shot?.base64 || "";
+          if (b64) {
+            return pack({
+              ok: true,
+              method: "screenshot",
+              mimeType: "image/png",
+              width: val.rect?.width || val.naturalWidth || 0,
+              height: val.rect?.height || val.naturalHeight || 0,
+              dataBase64: b64.replace(/^data:image\/[a-z+]+;base64,/i, ""),
+            });
+          }
+        } catch {}
+      }
+
+      return pack({ ok: false, reason: val?.reason || "无法从 Gemini 网页端提取生成图片" });
+    })();
+  };
+
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+function buildGeminiClosePageCode(pageId) {
+  const cfgJson = JSON.stringify({ pageId, resultBegin: RESULT_BEGIN, resultEnd: RESULT_END });
+  const fn = function (CFG) {
+    return (async () => {
+      const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
+      try {
+        const page = await browser.page(CFG.pageId);
+        await page.close();
+      } catch {}
+      return pack({ ok: true });
+    })();
+  };
+  return `(${fn.toString()})(${cfgJson})`;
+}
+
+export async function runGeminiWebImageGeneration({
+  prompt = "",
+  aspect = "1:1",
+  refPaths = [],
+  outputDir,
+  serverUrl = DEFAULT_BROWSEROS_MCP_URL,
+  fetchImpl = globalThis.fetch,
+  mcpClient = null,
+  signal,
+  onProgress,
+} = {}) {
+  const cleanPrompt = formatGeminiWebPrompt(prompt, aspect, Array.isArray(refPaths) && refPaths.length > 0);
+  if (!cleanPrompt) throw new Error("Gemini 网页端生图提示词不能为空");
+  if (!outputDir) throw new Error("Gemini 网页端生图缺少 outputDir 参数");
+
+  const client = mcpClient || new BrowserOsMcpClient({ serverUrl, fetchImpl });
+  let pageId = "";
+
+  try {
+    onProgress?.("正在连接 BrowserOS neo 打开 Gemini 网页端后台标签页…");
+    const stage1 = await client.runScript(
+      buildGeminiStage1Code({ promptText: cleanPrompt, refPaths }),
+      { timeout: 42_000, signal },
+    );
+    if (!stage1?.ok || !stage1?.pageId) {
+      throw new Error(stage1?.reason || "Gemini 网页端提交生图请求失败");
+    }
+    pageId = stage1.pageId;
+    onProgress?.("已在 Gemini 网页端发送提示词，正在等待生成图像…");
+
+    let ready = false;
+    for (let round = 1; round <= 4; round++) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+      onProgress?.(`Gemini 网页端生成中（第 ${round}/4 轮检查）…`);
+      const poll = await client.runScript(
+        buildGeminiStage2PollCode({
+          pageId,
+          baselineImgCount: stage1.baselineImgCount || 0,
+          baselineResponseCount: stage1.baselineResponseCount || 0,
+          maxPollMs: 28_000,
+        }),
+        { timeout: 35_000, signal },
+      );
+      if (poll?.blocked || poll?.ok === false) {
+        throw new Error(poll?.reason || "Gemini 网页端生图被中断");
+      }
+      if (poll?.ready) {
+        ready = true;
+        break;
+      }
+    }
+
+    if (!ready) {
+      throw new Error("Gemini 网页端生图等待超时（约 2 分钟未返回成品大图），请稍后重试。");
+    }
+
+    onProgress?.("Gemini 网页端已出图，正在抓回高清图像并落盘…");
+    const extracted = await client.runScript(buildGeminiStage3ExtractCode({ pageId }), {
+      timeout: 40_000,
+      maxChars: 8_000_000,
+      signal,
+    });
+    if (!extracted?.ok || !extracted?.dataBase64) {
+      throw new Error(extracted?.reason || "未能从 Gemini 网页端提取生成图像");
+    }
+
+    const buffer = Buffer.from(String(extracted.dataBase64), "base64");
+    if (!buffer.length) {
+      throw new Error("Gemini 网页端返回的图片内容为空");
+    }
+    mkdirSync(outputDir, { recursive: true });
+    const mimeType = String(extracted.mimeType || "image/png").toLowerCase();
+    const ext = MIME_TO_EXT[mimeType] || ".png";
+    const fileName = `gemini-web-${Date.now()}-${randomUUID().slice(0, 8)}${ext}`;
+    const localPath = join(outputDir, fileName);
+    writeFileSync(localPath, buffer);
+
+    return {
+      ok: true,
+      provider: "gemini-web",
+      model: "nano-banana-web",
+      images: [
+        {
+          local_path: localPath,
+          width: Number(extracted.width) || 0,
+          height: Number(extracted.height) || 0,
+          mime_type: mimeType,
+        },
+      ],
+    };
+  } finally {
+    if (pageId) {
+      try {
+        await client.runScript(buildGeminiClosePageCode(pageId), { timeout: 10_000 });
+      } catch {
+        // 忽略关闭标签页时的次要错误
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 4. 本地 LocalAI 通道（经 media_broker.py）
+// ============================================================================
+
+function parseJsonFromText(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {}
+  const lastClose = text.lastIndexOf("}");
+  if (lastClose < 0) return null;
+  for (let i = text.indexOf("{"); i >= 0 && i < lastClose; i = text.indexOf("{", i + 1)) {
+    try {
+      return JSON.parse(text.slice(i, lastClose + 1));
+    } catch {}
+  }
+  return null;
+}
+
+function runExecFileAsync(execFileFn, bin, args, options = {}) {
+  return new Promise((resolvePromise) => {
+    execFileFn(bin, args, options, (err, stdout, stderr) => {
+      resolvePromise({
+        err,
+        stdout: String(stdout || ""),
+        stderr: String(stderr || ""),
+      });
+    });
+  });
+}
+
+export function buildLocalAiImageArgs({
+  brokerPath = DEFAULT_LOCALAI_BROKER_PATH,
+  preset = "qwen21",
+  prompt = "",
+  aspect = "1:1",
+  inputRelativePath = "",
+  denoise = 1,
+} = {}) {
+  const cleanPrompt = String(prompt || "").trim();
+  if (!cleanPrompt) throw new Error("本地 LocalAI 生图提示词不能为空");
+  const hasInput = Boolean(String(inputRelativePath || "").trim());
+  const effectivePreset = normalizeLocalAiPreset(preset, hasInput);
+  const dims = getLocalAiDimensions(aspect);
+  const args = [
+    brokerPath,
+    "image",
+    "--preset",
+    effectivePreset,
+    "--prompt",
+    cleanPrompt,
+    "--width",
+    String(dims.width),
+    "--height",
+    String(dims.height),
+  ];
+  if (hasInput) {
+    args.push("--input", String(inputRelativePath).trim(), "--denoise", String(denoise ?? 1));
+  }
+  return { args, preset: effectivePreset, width: dims.width, height: dims.height };
+}
+
+export function resolveLocalAiOutputPath(outputItem, outputsDir = DEFAULT_LOCALAI_OUTPUTS_DIR) {
+  if (!outputItem || typeof outputItem !== "object") return "";
+  if (outputItem.local_path) return resolve(String(outputItem.local_path));
+  if (outputItem.path) return resolve(String(outputItem.path));
+  const filename = String(outputItem.filename || "").trim();
+  if (!filename) return "";
+  const subfolder = String(outputItem.subfolder || "").trim();
+  return subfolder ? join(outputsDir, subfolder, filename) : join(outputsDir, filename);
+}
+
+export async function probeLocalAi({
+  brokerPath = DEFAULT_LOCALAI_BROKER_PATH,
+  pythonBin = "python3",
+  execFileFn = execFile,
+  timeoutMs = 6_000,
+} = {}) {
+  if (!existsSync(brokerPath)) {
+    return {
+      ok: false,
+      presets: [],
+      error: `未找到 LocalAI media_broker.py：${brokerPath}`,
+    };
+  }
+  const { err, stdout, stderr } = await runExecFileAsync(
+    execFileFn,
+    pythonBin,
+    [brokerPath, "routes", "--probe"],
+    { timeout: timeoutMs },
+  );
+  const parsed = parseJsonFromText(stdout);
+  if (err && !parsed) {
+    return {
+      ok: false,
+      presets: [],
+      error: stderr.trim() || err.message || "探测 LocalAI 路由失败",
+    };
+  }
+  const routes = Array.isArray(parsed?.routes) ? parsed.routes : [];
+  const matched = routes.filter((r) => LOCALAI_PRESETS.includes(String(r?.preset || "")));
+  return {
+    ok: Boolean(parsed?.ok && matched.length > 0),
+    presets: matched.map((r) => ({
+      preset: r.preset,
+      model: r.model || "",
+      kind: r.kind || "",
+      state: r.state || "offline",
+      lifecycle: r.lifecycle || "on_demand",
+    })),
+    memoryLease: parsed?.memory_lease || null,
+    error: parsed?.ok ? undefined : parsed?.error || stderr.trim() || "LocalAI 路由不可用",
+  };
+}
+
+export async function runLocalAiImageGeneration({
+  prompt = "",
+  aspect = "1:1",
+  refPaths = [],
+  preset = "qwen21",
+  outputDir,
+  brokerPath = DEFAULT_LOCALAI_BROKER_PATH,
+  inboxDir = DEFAULT_LOCALAI_INBOX_DIR,
+  outputsDir = DEFAULT_LOCALAI_OUTPUTS_DIR,
+  pythonBin = "python3",
+  execFileFn = execFile,
+  signal,
+  onProgress,
+  pollIntervalMs = 2_000,
+  maxWaitMs = 300_000,
+} = {}) {
+  if (!outputDir) throw new Error("本地 LocalAI 生图缺少 outputDir 参数");
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+
+  const cleanRefs = (Array.isArray(refPaths) ? refPaths : []).map((p) => String(p || "").trim()).filter(Boolean);
+  let inputRelativePath = "";
+  if (cleanRefs.length > 0) {
+    const firstRef = cleanRefs[0];
+    if (!existsSync(firstRef)) {
+      throw new Error(`参考图文件不存在：${firstRef}`);
+    }
+    const safeName = basename(firstRef).replace(/[^a-zA-Z0-9._-]/g, "_") || "input.png";
+    const relName = join("canvas-edit", `${Date.now()}-${safeName}`);
+    const destInInbox = join(inboxDir, relName);
+    mkdirSync(dirname(destInInbox), { recursive: true });
+    copyFileSync(firstRef, destInInbox);
+    inputRelativePath = relName.replace(/\\/g, "/");
+  }
+
+  // 严格遵守样张关卡：每次只提交 1 张，绝不循环连发或传 --batch
+  const built = buildLocalAiImageArgs({
+    brokerPath,
+    preset,
+    prompt,
+    aspect,
+    inputRelativePath,
+    denoise: 1,
+  });
+
+  onProgress?.(`正在提交本地 LocalAI 任务（预设：${built.preset}，${built.width}×${built.height}）…`);
+  const submitRes = await runExecFileAsync(execFileFn, pythonBin, built.args, {
+    timeout: 45_000,
+  });
+  const submitParsed = parseJsonFromText(submitRes.stdout);
+
+  if (submitRes.err || !submitParsed?.ok || !submitParsed?.job?.id) {
+    // 原样透传 8192 保护性报错或 broker 原始错误，绝不掩盖或盲目重试
+    const rawDetail =
+      submitParsed?.error ||
+      submitParsed?.error_type ||
+      submitRes.stderr.trim() ||
+      submitRes.err?.message ||
+      "本地 LocalAI 提交任务失败";
+    throw new Error(rawDetail);
+  }
+
+  const brokerJobId = String(submitParsed.job.id);
+  onProgress?.(`本地 LocalAI 已受理任务 ${brokerJobId}，正在等待出图…`);
+
+  const deadline = Date.now() + maxWaitMs;
+  let finalJob = submitParsed.job;
+
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+    const st = String(finalJob?.status || "");
+    if (st === "done") break;
+    if (st === "failed" || st === "lost") {
+      throw new Error(finalJob?.error || finalJob?.error_type || `本地 LocalAI 任务失败（${st}）`);
+    }
+
+    await sleepWithAbort(pollIntervalMs, signal);
+
+    const statusRes = await runExecFileAsync(execFileFn, pythonBin, [brokerPath, "status", brokerJobId], {
+      timeout: 20_000,
+    });
+    const statusParsed = parseJsonFromText(statusRes.stdout);
+    if (statusRes.err && !statusParsed) {
+      throw new Error(statusRes.stderr.trim() || statusRes.err.message || `查询本地任务 ${brokerJobId} 失败`);
+    }
+    if (statusParsed && statusParsed.ok === false) {
+      throw new Error(statusParsed.error || `查询本地任务 ${brokerJobId} 失败`);
+    }
+    if (statusParsed?.job) {
+      finalJob = statusParsed.job;
+      if (finalJob.wait_reason) {
+        onProgress?.(`本地 LocalAI（${brokerJobId}）：${finalJob.wait_reason}`);
+      }
+    }
+  }
+
+  if (String(finalJob?.status || "") !== "done") {
+    throw new Error(`本地 LocalAI 任务 ${brokerJobId} 等待超时，当前状态：${finalJob?.status || "unknown"}`);
+  }
+
+  const outputs = Array.isArray(finalJob.outputs) ? finalJob.outputs : [];
+  if (outputs.length === 0) {
+    throw new Error(`本地 LocalAI 任务 ${brokerJobId} 已完成但未返回输出文件`);
+  }
+
+  mkdirSync(outputDir, { recursive: true });
+  const copiedImages = [];
+  for (const outItem of outputs.slice(0, 1)) {
+    const srcPath = resolveLocalAiOutputPath(outItem, outputsDir);
+    if (!srcPath || !existsSync(srcPath)) {
+      throw new Error(`本地 LocalAI 产物文件不存在：${srcPath || JSON.stringify(outItem)}`);
+    }
+    const ext = extname(srcPath) || ".png";
+    const destPath = join(outputDir, `localai-${built.preset}-${Date.now()}-${randomUUID().slice(0, 6)}${ext}`);
+    copyFileSync(srcPath, destPath);
+    copiedImages.push({
+      local_path: destPath,
+      width: built.width,
+      height: built.height,
+    });
+  }
+
+  return {
+    ok: true,
+    provider: "localai",
+    model: built.preset,
+    jobId: brokerJobId,
+    images: copiedImages,
+  };
+}
+
+// ============================================================================
+// 5. 智能接力路由器（executeWithProviderRouter）
+// ============================================================================
+
+export async function executeWithProviderRouter({
+  provider = "auto",
+  usageTracker,
+  execGflow,
+  execGeminiWeb,
+  execLocalAi,
+  allowLocalAiFallback = false,
+  onProgress,
+} = {}) {
+  const requested = normalizeProvider(provider);
+
+  const recordSuccess = (usedProvider, result) => {
+    const imgCount = Array.isArray(result?.images) ? result.images.length : 1;
+    if (usageTracker && imgCount > 0) {
+      usageTracker.recordUsage(usedProvider, imgCount);
+    }
+    return result;
+  };
+
+  if (requested === "gflow") {
+    const res = await execGflow();
+    return recordSuccess("gflow", {
+      ...res,
+      provider: "gflow",
+      fallbackFrom: "",
+      fallbackReason: "",
+    });
+  }
+
+  if (requested === "gemini-web") {
+    const res = await execGeminiWeb();
+    return recordSuccess("gemini-web", {
+      ...res,
+      provider: "gemini-web",
+      fallbackFrom: "",
+      fallbackReason: "",
+    });
+  }
+
+  if (requested === "localai") {
+    const res = await execLocalAi();
+    return recordSuccess("localai", {
+      ...res,
+      provider: "localai",
+      fallbackFrom: "",
+      fallbackReason: "",
+    });
+  }
+
+  // 智能接力（auto）策略
+  const dailyReached = Boolean(usageTracker?.isGflowDailyLimitReached?.());
+  const dailyLimit = usageTracker?.gflowDailyLimit ?? DEFAULT_GFLOW_DAILY_LIMIT;
+  let fallbackReason = "";
+
+  if (!dailyReached) {
+    try {
+      const res = await execGflow();
+      return recordSuccess("gflow", {
+        ...res,
+        provider: "gflow",
+        fallbackFrom: "",
+        fallbackReason: "",
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (!isQuotaExhaustedError(errMsg)) {
+        throw err;
+      }
+      fallbackReason = `GFlow 触发限流/配额耗尽（${errMsg.slice(0, 80)}），已自动接力至 Gemini 网页端`;
+      onProgress?.(`⚡ ${fallbackReason}`);
+    }
+  } else {
+    fallbackReason = `GFlow 今日已达上限（${dailyLimit}/${dailyLimit}），已自动接力至 Gemini 网页端`;
+    onProgress?.(`⚡ ${fallbackReason}`);
+  }
+
+  // 自动接力到 Gemini 网页端
+  try {
+    const webRes = await execGeminiWeb();
+    return recordSuccess("gemini-web", {
+      ...webRes,
+      provider: "gemini-web",
+      fallbackFrom: "gflow",
+      fallbackReason,
+    });
+  } catch (webErr) {
+    const webMsg = webErr instanceof Error ? webErr.message : String(webErr);
+    if (allowLocalAiFallback && typeof execLocalAi === "function") {
+      const localReason = `${fallbackReason}；Gemini 网页端暂不可用，已自动兜底至本地 LocalAI`;
+      onProgress?.(`⚡ ${localReason}`);
+      const localRes = await execLocalAi();
+      return recordSuccess("localai", {
+        ...localRes,
+        provider: "localai",
+        fallbackFrom: "gflow",
+        fallbackReason: localReason,
+      });
+    }
+    throw new Error(
+      `智能接力失败：${fallbackReason}，但 Gemini 网页端执行失败（${webMsg}）。请确认 BrowserOS neo 已打开并登录 Gemini，或手动切换至「本地 LocalAI」通道。`,
+    );
+  }
+}

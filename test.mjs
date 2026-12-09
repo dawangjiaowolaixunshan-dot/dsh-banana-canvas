@@ -1,0 +1,927 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import vm from "node:vm";
+import {
+  apply,
+  buildAnnotatedEditPrompt,
+  buildGflowArgs,
+  createBananaCanvasRuntime,
+  detectImageDimensions,
+  isPathAllowedForRead,
+  parseGflowJsonOutput,
+} from "./index.js";
+import {
+  BrowserOsMcpClient,
+  UsageTracker,
+  buildLocalAiImageArgs,
+  executeWithProviderRouter,
+  isQuotaExhaustedError,
+  parseMcpResponseBody,
+  runLocalAiImageGeneration,
+} from "./providers.js";
+
+// 合法的 1x1 透明 PNG
+const TINY_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const TINY_PNG_DATA_URL = `data:image/png;base64,${TINY_PNG_BASE64}`;
+
+function makeMockReq(method, url, body = null, headers = {}) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = url;
+  req.headers = headers;
+  req.body = body;
+  return req;
+}
+
+function makeMockRes() {
+  const chunks = [];
+  let statusCode = 0;
+  let resHeaders = {};
+  let resolveDone;
+  const done = new Promise((r) => {
+    resolveDone = r;
+  });
+  const res = new EventEmitter();
+  res.writeHead = (code, headers = {}) => {
+    statusCode = code;
+    resHeaders = headers;
+  };
+  res.write = (chunk) => {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    return true;
+  };
+  res.end = (chunk) => {
+    if (chunk !== undefined) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    }
+    resolveDone({
+      status: statusCode,
+      headers: resHeaders,
+      body: Buffer.concat(chunks),
+      text: () => Buffer.concat(chunks).toString("utf8"),
+      json: () => JSON.parse(Buffer.concat(chunks).toString("utf8")),
+    });
+  };
+  return { res, done };
+}
+
+function createFakeSpawn(outImagePath, { delayMs = 20, hang = false } = {}) {
+  const calls = [];
+  const spawnFn = (bin, args) => {
+    calls.push({ bin, args });
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.killed = false;
+    child.kill = () => {
+      child.killed = true;
+      setTimeout(() => child.emit("close", null), 5);
+    };
+
+    if (!hang) {
+      setTimeout(() => {
+        if (child.killed) return;
+        const payload = {
+          status: "ok",
+          model: "PAPER_VOLCANO",
+          project_id: "395f0fb0-0109-4e07-9d58-7fa40c07099d",
+          images: [
+            {
+              local_path: outImagePath,
+              media_name: "media-uuid-001",
+              dimensions: { width: 2048, height: 2048 },
+            },
+          ],
+        };
+        child.stdout.emit("data", Buffer.from(`INFO starting...\n${JSON.stringify(payload)}\n`));
+        child.emit("close", 0);
+      }, delayMs);
+    }
+    return child;
+  };
+  return { spawnFn, calls };
+}
+
+test("buildGflowArgs 正确构造 t2i / i2i / upscale 与思考等级参数", () => {
+  const t2i = buildGflowArgs({
+    mode: "t2i",
+    prompt: "一只戴墨镜的橘猫",
+    model: "nano3",
+    aspect: "16:9",
+    count: 2,
+    thinkingLevel: "high",
+    projectId: "proj-123",
+  });
+  assert.deepEqual(t2i, [
+    "image",
+    "t2i",
+    "一只戴墨镜的橘猫",
+    "--model",
+    "nano3",
+    "--aspect",
+    "16:9",
+    "-n",
+    "2",
+    "--json",
+    "--project",
+    "proj-123",
+    "--thinking-level",
+    "high",
+  ]);
+
+  const i2i = buildGflowArgs({
+    mode: "i2i",
+    prompt: "融合风格",
+    refs: ["/a.png", "/b.png", "/c.png", "/d.png"],
+    model: "nano2-lite", // 最多 3 张参考图
+    aspect: "1:1",
+    count: 1,
+    thinkingLevel: "medium",
+  });
+  assert.equal(i2i.filter((x) => x === "--ref").length, 3);
+  assert.ok(i2i.includes("--thinking-level"));
+  assert.ok(i2i.includes("medium"));
+
+  const up = buildGflowArgs({
+    mode: "upscale",
+    mediaId: "uuid-999",
+    scale: "4k",
+    projectId: "proj-123",
+    outDir: "/tmp/out",
+  });
+  assert.deepEqual(up, [
+    "image",
+    "upscale",
+    "uuid-999",
+    "--scale",
+    "4k",
+    "--json",
+    "--project",
+    "proj-123",
+    "--out",
+    "/tmp/out",
+  ]);
+});
+
+test("buildAnnotatedEditPrompt 生成编号局部改图提示词并包含严禁渲染红圈编号约束", () => {
+  const prompt = buildAnnotatedEditPrompt({
+    prompt: "整体保持自然阳光质感",
+    annotations: [
+      { index: 1, tool: "brush", instruction: "换成手拿冰美式咖啡" },
+      { index: 2, tool: "rect", instruction: "背景墙壁改为浅灰色微水泥" },
+    ],
+    extraRefCount: 1,
+  });
+  assert.match(prompt, /参考图 1/);
+  assert.match(prompt, /参考图 2/);
+  assert.match(prompt, /参考图 3/);
+  assert.match(prompt, /① \[涂抹区域\]：换成手拿冰美式咖啡/);
+  assert.match(prompt, /② \[矩形框选区域\]：背景墙壁改为浅灰色微水泥/);
+  assert.match(prompt, /整体保持自然阳光质感/);
+  assert.match(prompt, /严禁将参考图 2 中的任何红圈/);
+  assert.match(prompt, /NEVER render any red circles/);
+});
+
+test("isPathAllowedForRead 拦截路径穿越与非白名单文件", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-sec-"));
+  try {
+    const inside = join(tmp, "sessions", "s1", "assets", "ok.png");
+    const traversal = join(tmp, "sessions", "..", "..", "etc", "passwd");
+    const nonImage = join(tmp, "sessions", "s1", "state.json");
+
+    assert.equal(isPathAllowedForRead(inside, { baseDir: tmp }).ok, true);
+    assert.equal(isPathAllowedForRead("/etc/passwd", { baseDir: tmp }).ok, false);
+    assert.equal(isPathAllowedForRead(traversal, { baseDir: tmp }).ok, false);
+    assert.equal(isPathAllowedForRead(nonImage, { baseDir: tmp }).ok, false);
+
+    const registered = new Set(["/Users/demo/custom-approved.png"]);
+    assert.equal(
+      isPathAllowedForRead("/Users/demo/custom-approved.png", { baseDir: tmp, registeredPaths: registered }).ok,
+      true,
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("状态持久化与并发写入保持原子一致不丢节点", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-state-"));
+  try {
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+    await Promise.all(
+      Array.from({ length: 8 }, (_, idx) =>
+        rt.enqueueSessionWrite("session-concurrent", (st) => {
+          st.nodes.push({ id: `n-${idx}`, x: idx * 100, y: 100 });
+          return st;
+        }),
+      ),
+    );
+    const loaded = rt.loadSessionState("session-concurrent");
+    assert.equal(loaded.nodes.length, 8);
+    assert.deepEqual(
+      loaded.nodes.map((n) => n.id),
+      ["n-0", "n-1", "n-2", "n-3", "n-4", "n-5", "n-6", "n-7"],
+    );
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("端到端 HTTP 路由：上传、圈选改图、血缘连线、超分、保存工作区与取消任务", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-e2e-"));
+  const outImg = join(tmp, "generated-2k.png");
+  writeFileSync(outImg, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+  const { spawnFn, calls } = createFakeSpawn(outImg, { delayMs: 15 });
+  const revealed = [];
+  const rt = createBananaCanvasRuntime({
+    baseDir: tmp,
+    gflowBin: process.execPath,
+    spawnFn,
+    execFileFn: (_bin, _args, _opts, cb) => cb(null, "gflow 0.9.9-nano3", ""),
+    probeProviders: async () => ({
+      geminiWeb: { ok: true, url: "http://127.0.0.1:9010/mcp", latencyMs: 12 },
+      localai: { ok: true, presets: [{ preset: "qwen21", state: "offline" }] },
+    }),
+    revealFn: async (p) => {
+      revealed.push(p);
+      return { ok: true };
+    },
+  });
+
+  try {
+    // 1. Health
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleHealth(makeMockReq("GET", "/plugins/banana-canvas/health"), res);
+      const out = await done;
+      assert.equal(out.status, 200);
+      const data = out.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.models[0].id, "nano3");
+    }
+
+    // 2. Upload PNG DataURL & 识别 1x1 尺寸
+    let uploaded;
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleUpload(
+        makeMockReq("POST", "/plugins/banana-canvas/upload", {
+          sessionId: "sess-1",
+          dataUrl: TINY_PNG_DATA_URL,
+        }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 200);
+      uploaded = out.json();
+      assert.equal(uploaded.ok, true);
+      assert.equal(uploaded.width, 1);
+      assert.equal(uploaded.height, 1);
+      assert.equal(existsSync(uploaded.path), true);
+    }
+
+    // 3. 保存初始父节点到状态
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleState(
+        makeMockReq("POST", "/plugins/banana-canvas/state", {
+          sessionId: "sess-1",
+          nodes: [
+            {
+              id: "parent-1",
+              kind: "image",
+              imagePath: uploaded.path,
+              url: uploaded.url,
+              x: 100,
+              y: 100,
+              cardWidth: 280,
+              cardHeight: 320,
+            },
+          ],
+          edges: [],
+        }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 200);
+    }
+
+    // 4. 发起编号圈选改图任务
+    let genJobId = "";
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleGenerate(
+        makeMockReq("POST", "/plugins/banana-canvas/generate", {
+          sessionId: "sess-1",
+          mode: "i2i",
+          prompt: "保持棚拍光线",
+          model: "nano3",
+          aspect: "1:1",
+          count: 1,
+          thinkingLevel: "high",
+          sourceNodeId: "parent-1",
+          sourceImagePath: uploaded.path,
+          annotatedImageDataUrl: TINY_PNG_DATA_URL,
+          annotations: [{ index: 1, tool: "brush", instruction: "换成金色手提包" }],
+        }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 202);
+      const data = out.json();
+      assert.equal(data.ok, true);
+      genJobId = data.job.id;
+    }
+
+    // 等待异步任务完成
+    await new Promise((r) => setTimeout(r, 80));
+
+    {
+      const { res, done } = makeMockRes();
+      rt.handlers.handleJob(makeMockReq("GET", `/plugins/banana-canvas/job?id=${genJobId}`), res);
+      const out = await done;
+      const data = out.json();
+      assert.equal(data.job.status, "completed");
+      assert.equal(data.job.createdNodeIds.length, 1);
+    }
+
+    // 检查 gflow 参数中是否传入了 原图 + 引导图 两个 --ref
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].args[1], "i2i");
+    assert.equal(calls[0].args.filter((x) => x === "--ref").length, 2);
+
+    // 验证状态自动追加子节点与父子血缘连线
+    const stateAfter = rt.loadSessionState("sess-1");
+    assert.equal(stateAfter.nodes.length, 2);
+    assert.equal(stateAfter.edges.length, 1);
+    assert.equal(stateAfter.edges[0].from, "parent-1");
+    assert.equal(stateAfter.edges[0].kind, "parent");
+    const childNode = stateAfter.nodes[1];
+    assert.ok(childNode.x > 100);
+
+    // 5. 2K 超清放大
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleUpscale(
+        makeMockReq("POST", "/plugins/banana-canvas/upscale", {
+          sessionId: "sess-1",
+          sourceNodeId: childNode.id,
+          scale: "2k",
+        }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 202);
+    }
+    await new Promise((r) => setTimeout(r, 80));
+    const stateUpscaled = rt.loadSessionState("sess-1");
+    assert.equal(stateUpscaled.nodes.length, 3);
+    assert.equal(stateUpscaled.edges.at(-1).kind, "upscale");
+
+    // 6. 安全读取图片与越界拒绝
+    {
+      const { res, done } = makeMockRes();
+      rt.handlers.handleFile(
+        makeMockReq("GET", `/plugins/banana-canvas/file?path=${encodeURIComponent(uploaded.path)}`),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 200);
+      assert.equal(out.headers["Content-Type"], "image/png");
+    }
+    {
+      const { res, done } = makeMockRes();
+      rt.handlers.handleFile(makeMockReq("GET", "/plugins/banana-canvas/file?path=%2Fetc%2Fpasswd"), res);
+      const out = await done;
+      assert.equal(out.status, 403);
+    }
+
+    // 7. 访达显示 & 保存到工作区
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleReveal(
+        makeMockReq("POST", "/plugins/banana-canvas/reveal", { path: uploaded.path }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 200);
+      assert.equal(revealed.length, 1);
+    }
+    {
+      const wsDir = join(tmp, "workspace-export");
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleSaveToWorkspace(
+        makeMockReq("POST", "/plugins/banana-canvas/save-to-workspace", {
+          path: uploaded.path,
+          workspaceDir: wsDir,
+          fileName: "hero-shot",
+        }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 200);
+      const data = out.json();
+      assert.equal(existsSync(data.destPath), true);
+    }
+
+    // 8. 取消运行中的任务
+    const hangSpawn = createFakeSpawn(outImg, { hang: true });
+    const rtCancel = createBananaCanvasRuntime({ baseDir: tmp, gflowBin: process.execPath, spawnFn: hangSpawn.spawnFn });
+    const { job: hangJob } = rtCancel.startGenerateJob({
+      sessionId: "sess-cancel",
+      prompt: "测试取消",
+    });
+    const { res: cancelRes, done: cancelDone } = makeMockRes();
+    await rtCancel.handlers.handleJobCancel(
+      makeMockReq("POST", "/plugins/banana-canvas/job/cancel", { id: hangJob.id }),
+      cancelRes,
+    );
+    const cancelOut = await cancelDone;
+    assert.equal(cancelOut.status, 200);
+    assert.equal(cancelOut.json().job.status, "cancelled");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("parseGflowJsonOutput 与 detectImageDimensions 解析稳健", () => {
+  const parsed = parseGflowJsonOutput('warning: blah\n{"status":"ok","images":[]}');
+  assert.deepEqual(parsed, { status: "ok", images: [] });
+  const dims = detectImageDimensions(Buffer.from(TINY_PNG_BASE64, "base64"));
+  assert.deepEqual(dims, { width: 1, height: 1 });
+});
+
+test("插件 apply 注册路由与 /canvas 斜杠命令", async () => {
+  const routes = [];
+  const commands = [];
+  const ctx = {
+    webServer: {
+      register: (route) => {
+        routes.push(route);
+        return () => {};
+      },
+    },
+    commands: {
+      register: (cmd) => {
+        commands.push(cmd);
+        return () => {};
+      },
+    },
+    effect: (fn) => fn(),
+  };
+
+  apply(ctx, { enabled: true });
+  assert.ok(routes.length >= 11);
+  assert.ok(routes.some((r) => r.path === "/plugins/banana-canvas/generate"));
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].name, "canvas");
+
+  const helpMsg = await commands[0].handler({ rawInput: "", sessionId: "test-cmd" });
+  assert.match(helpMsg, /Banana 画布/);
+  const statusMsg = await commands[0].handler({ rawInput: "status", sessionId: "test-cmd" });
+  assert.match(statusMsg, /画布图像节点/);
+});
+
+test("client.js 语法有效并通过 window.__ModuleLoader__.load 正确导出", () => {
+  const source = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let loadedDef = null;
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(def) {
+          loadedDef = def;
+        },
+      },
+      location: { origin: "http://127.0.0.1:3000" },
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  vm.runInNewContext(source, sandbox, { filename: "client.js" });
+
+  assert.ok(loadedDef, "client.js 必须调用 window.__ModuleLoader__.load");
+  assert.equal(loadedDef.id, "dsh-banana-canvas");
+  assert.equal(typeof loadedDef.factory, "function");
+
+  const mod = loadedDef.factory(() => ({}));
+  assert.equal(mod.name, "dsh-banana-canvas");
+  assert.deepEqual(Array.from(mod.inject), ["slots"]);
+  assert.equal(typeof mod.apply, "function");
+  assert.equal(typeof mod.buildBezierPath, "function");
+  assert.ok(Array.from(mod.QUICK_RECIPES).length >= 6);
+  assert.equal(Array.from(mod.PROVIDER_OPTIONS).length, 4);
+  assert.equal(mod.formatProviderBadge("gflow", "nano3"), "Banana 3 · GFlow");
+  assert.equal(mod.formatProviderBadge("gemini-web", "nano-banana-web"), "🌐 Gemini 网页");
+  assert.equal(mod.formatProviderBadge("localai", "qwen21"), "🖥️ 本地 Qwen2.1");
+  assert.equal(mod.formatProviderBadge("localai", "noctq-edit"), "🖥️ 本地 NoctQ V4");
+
+  const pathStr = mod.buildBezierPath(
+    { x: 0, y: 0, cardWidth: 280, cardHeight: 320 },
+    { x: 400, y: 100, cardWidth: 280, cardHeight: 320 },
+  );
+  assert.match(pathStr, /^M 280 160 C /);
+});
+
+test("UsageTracker 计数、60 张上限判断与跨日自动归零", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-usage-"));
+  try {
+    let fakeDate = new Date(2026, 11, 9, 10, 0, 0);
+    const tracker = new UsageTracker({
+      baseDir: tmp,
+      gflowDailyLimit: 60,
+      nowFn: () => fakeDate,
+    });
+
+    assert.equal(tracker.isGflowDailyLimitReached(), false);
+    tracker.recordUsage("gflow", 59);
+    assert.equal(tracker.getTodayUsage().gflow, 59);
+    assert.equal(tracker.isGflowDailyLimitReached(), false);
+
+    tracker.recordUsage("gflow", 1);
+    assert.equal(tracker.getTodayUsage().gflow, 60);
+    assert.equal(tracker.isGflowDailyLimitReached(), true);
+
+    tracker.recordUsage("gemini-web", 3);
+    tracker.recordUsage("localai", 2);
+    const summary = tracker.getTodayUsage();
+    assert.equal(summary["gemini-web"], 3);
+    assert.equal(summary.localai, 2);
+    assert.equal(summary.total, 65);
+
+    // 跨日后自动归零
+    fakeDate = new Date(2026, 11, 10, 0, 5, 0);
+    const nextDay = tracker.getTodayUsage();
+    assert.equal(nextDay.date, "2026-12-10");
+    assert.equal(nextDay.gflow, 0);
+    assert.equal(nextDay["gemini-web"], 0);
+    assert.equal(nextDay.localai, 0);
+    assert.equal(tracker.isGflowDailyLimitReached(), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("isQuotaExhaustedError 精准识别中英文限流与配额耗尽错误", () => {
+  const positives = [
+    "HTTP 429 Too Many Requests",
+    "Rate limit exceeded, please retry later",
+    "Daily limit reached for image generation",
+    "Error: RESOURCE_EXHAUSTED: Quota exceeded",
+    "Insufficient credits to complete request",
+    "今日额度已用完，请明天再试",
+    "触发限流，请求过于频繁",
+    "日配额耗尽，已达日上限",
+  ];
+  for (const msg of positives) {
+    assert.equal(isQuotaExhaustedError(msg), true, `应识别为配额/限流错误：${msg}`);
+  }
+
+  const negatives = [
+    "ENOENT: no such file or directory",
+    "提示词不能为空",
+    "Invalid aspect ratio parameter",
+    "Connection refused 127.0.0.1:9010",
+  ];
+  for (const msg of negatives) {
+    assert.equal(isQuotaExhaustedError(msg), false, `不应误判为配额错误：${msg}`);
+  }
+});
+
+test("executeWithProviderRouter 智能接力：直出、满 60 张自动切、限流自动切与非限流原样报错", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-router-"));
+  try {
+    // 1. GFlow 正常直出
+    {
+      const tracker = new UsageTracker({ baseDir: join(tmp, "u1"), gflowDailyLimit: 60 });
+      let webCalled = false;
+      const res = await executeWithProviderRouter({
+        provider: "auto",
+        usageTracker: tracker,
+        execGflow: async () => ({ ok: true, model: "nano3", images: [{ local_path: "/a.png" }] }),
+        execGeminiWeb: async () => {
+          webCalled = true;
+          return { ok: true, images: [{ local_path: "/web.png" }] };
+        },
+      });
+      assert.equal(res.provider, "gflow");
+      assert.equal(res.fallbackFrom, "");
+      assert.equal(webCalled, false);
+      assert.equal(tracker.getTodayUsage().gflow, 1);
+    }
+
+    // 2. GFlow 已满 60 张直接切 Gemini 网页端
+    {
+      const tracker = new UsageTracker({ baseDir: join(tmp, "u2"), gflowDailyLimit: 60 });
+      tracker.recordUsage("gflow", 60);
+      let gflowCalled = false;
+      const res = await executeWithProviderRouter({
+        provider: "auto",
+        usageTracker: tracker,
+        execGflow: async () => {
+          gflowCalled = true;
+          return { ok: true, images: [{ local_path: "/g.png" }] };
+        },
+        execGeminiWeb: async () => ({
+          ok: true,
+          model: "nano-banana-web",
+          images: [{ local_path: "/web.png" }],
+        }),
+      });
+      assert.equal(gflowCalled, false);
+      assert.equal(res.provider, "gemini-web");
+      assert.equal(res.fallbackFrom, "gflow");
+      assert.match(res.fallbackReason, /60\/60/);
+      assert.equal(tracker.getTodayUsage()["gemini-web"], 1);
+    }
+
+    // 3. GFlow 报 429 限流时自动无缝切 Gemini 网页端
+    {
+      const tracker = new UsageTracker({ baseDir: join(tmp, "u3"), gflowDailyLimit: 60 });
+      const res = await executeWithProviderRouter({
+        provider: "auto",
+        usageTracker: tracker,
+        execGflow: async () => {
+          throw new Error("HTTP 429: daily quota exceeded");
+        },
+        execGeminiWeb: async () => ({
+          ok: true,
+          model: "nano-banana-web",
+          images: [{ local_path: "/web-fallback.png" }],
+        }),
+      });
+      assert.equal(res.provider, "gemini-web");
+      assert.equal(res.fallbackFrom, "gflow");
+      assert.match(res.fallbackReason, /限流|配额/);
+      assert.equal(tracker.getTodayUsage()["gemini-web"], 1);
+    }
+
+    // 4. GFlow 报普通错误时不静默乱切
+    {
+      const tracker = new UsageTracker({ baseDir: join(tmp, "u4"), gflowDailyLimit: 60 });
+      let webCalled = false;
+      await assert.rejects(
+        () =>
+          executeWithProviderRouter({
+            provider: "auto",
+            usageTracker: tracker,
+            execGflow: async () => {
+              throw new Error("参考图路径无效");
+            },
+            execGeminiWeb: async () => {
+              webCalled = true;
+              return { ok: true, images: [] };
+            },
+          }),
+        /参考图路径无效/,
+      );
+      assert.equal(webCalled, false);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("BrowserOsMcpClient 支持 JSON 与 SSE 响应解析及会话握手", async () => {
+  const jsonParsed = parseMcpResponseBody('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}', "application/json");
+  assert.deepEqual(jsonParsed.result, { ok: true });
+
+  const sseRaw = [
+    "event: message",
+    'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"p":1}}',
+    "",
+    "event: message",
+    'data: {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"<<<DBC_GEMINI_RESULT_BEGIN>>>{\\"ok\\":true,\\"pageId\\":\\"p1\\"}<<<DBC_GEMINI_RESULT_END>>>"}]}}',
+    "",
+  ].join("\n");
+  const sseParsed = parseMcpResponseBody(sseRaw, "text/event-stream");
+  assert.equal(sseParsed.id, 2);
+
+  const seenHeaders = [];
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    seenHeaders.push({ method: body.method, sid: opts.headers["mcp-session-id"] || "" });
+    if (body.method === "initialize") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([
+          ["content-type", "application/json"],
+          ["mcp-session-id", "sid-abc-123"],
+        ]),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } }),
+      };
+    }
+    if (body.method === "notifications/initialized") {
+      return { ok: true, status: 202, headers: new Map(), text: async () => "" };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([["content-type", "text/event-stream"]]),
+      text: async () => sseRaw,
+    };
+  };
+
+  const client = new BrowserOsMcpClient({ serverUrl: "http://127.0.0.1:9010/mcp", fetchImpl: fakeFetch });
+  const result = await client.runScript("return 1;", { timeout: 20_000 });
+  assert.deepEqual(result, { ok: true, pageId: "p1" });
+  assert.equal(seenHeaders[0].method, "initialize");
+  assert.equal(seenHeaders[2].method, "tools/call");
+  assert.equal(seenHeaders[2].sid, "sid-abc-123");
+});
+
+test("LocalAI 参数构造、样张单发与 8192 保护性报错原样透传", async () => {
+  const t2i = buildLocalAiImageArgs({
+    brokerPath: "/fake/media_broker.py",
+    preset: "qwen21",
+    prompt: "一杯冰美式咖啡",
+    aspect: "16:9",
+  });
+  assert.deepEqual(t2i.args, [
+    "/fake/media_broker.py",
+    "image",
+    "--preset",
+    "qwen21",
+    "--prompt",
+    "一杯冰美式咖啡",
+    "--width",
+    "1344",
+    "--height",
+    "768",
+  ]);
+  assert.equal(t2i.args.includes("--batch"), false);
+
+  const edit = buildLocalAiImageArgs({
+    brokerPath: "/fake/media_broker.py",
+    preset: "qwen21",
+    prompt: "换成红色包装",
+    aspect: "3:4",
+    inputRelativePath: "canvas-edit/123-demo.png",
+  });
+  assert.equal(edit.preset, "edit21");
+  assert.ok(edit.args.includes("--input"));
+  assert.ok(edit.args.includes("--denoise"));
+  assert.equal(edit.args[edit.args.indexOf("--denoise") + 1], "1");
+
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-localai-"));
+  try {
+    const outDir = join(tmp, "assets");
+    const inboxDir = join(tmp, "inbox");
+    const outputsDir = join(tmp, "outputs");
+    const fakeOutFile = join(outputsDir, "qwen21_0001.png");
+    const fakeRefFile = join(tmp, "src.png");
+    writeFileSync(fakeRefFile, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+    // 1. 8192 保护性报错原样透传
+    const protectiveMsg = "8192 保护性拦截：已有同底图样张任务正在运行，请等待出图确认后再提交";
+    await assert.rejects(
+      () =>
+        runLocalAiImageGeneration({
+          prompt: "测试保护性报错",
+          aspect: "1:1",
+          refPaths: [fakeRefFile],
+          preset: "qwen21",
+          outputDir: outDir,
+          inboxDir,
+          outputsDir,
+          execFileFn: (_bin, _args, _opts, cb) =>
+            cb(
+              new Error("exit 1"),
+              JSON.stringify({ ok: false, error: protectiveMsg, status: "not_submitted" }),
+              "",
+            ),
+        }),
+      (err) => err.message === protectiveMsg,
+    );
+
+    // 2. 正常提交 -> 轮询 status -> 复制成品到会话 assets
+    mkdirSync(outputsDir, { recursive: true });
+    writeFileSync(fakeOutFile, Buffer.from(TINY_PNG_BASE64, "base64"));
+    let statusCalls = 0;
+    const okRes = await runLocalAiImageGeneration({
+      prompt: "一杯咖啡",
+      aspect: "1:1",
+      preset: "noctq",
+      outputDir: outDir,
+      inboxDir,
+      outputsDir,
+      pollIntervalMs: 10,
+      execFileFn: (_bin, args, _opts, cb) => {
+        if (args[1] === "image") {
+          cb(null, JSON.stringify({ ok: true, job: { id: "img-job-88", status: "queued" } }), "");
+          return;
+        }
+        if (args[1] === "status" && args[2] === "img-job-88") {
+          statusCalls += 1;
+          if (statusCalls === 1) {
+            cb(null, JSON.stringify({ ok: true, job: { id: "img-job-88", status: "running" } }), "");
+          } else {
+            cb(
+              null,
+              JSON.stringify({
+                ok: true,
+                job: { id: "img-job-88", status: "done", outputs: [{ filename: "qwen21_0001.png", subfolder: "" }] },
+              }),
+              "",
+            );
+          }
+          return;
+        }
+        cb(new Error("unexpected"), "", "");
+      },
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.provider, "localai");
+    assert.equal(okRes.model, "noctq");
+    assert.equal(okRes.images.length, 1);
+    assert.equal(existsSync(okRes.images[0].local_path), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("端到端 HTTP 路由：health 多通道状态与 generate 自动接力落盘", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-multi-e2e-"));
+  const webImg = join(tmp, "web-out.png");
+  writeFileSync(webImg, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+  const rt = createBananaCanvasRuntime({
+    baseDir: tmp,
+    gflowBin: process.execPath,
+    gflowDailyLimit: 60,
+    execFileFn: (_bin, _args, _opts, cb) => cb(null, "gflow 1.0.0", ""),
+    probeProviders: async () => ({
+      geminiWeb: { ok: true, url: "http://127.0.0.1:9010/mcp", latencyMs: 18 },
+      localai: { ok: true, presets: [{ preset: "qwen21", state: "offline" }, { preset: "noctq", state: "offline" }] },
+    }),
+    execGflow: async () => {
+      throw new Error("HTTP 429: daily limit reached");
+    },
+    execGeminiWeb: async () => ({
+      ok: true,
+      provider: "gemini-web",
+      model: "nano-banana-web",
+      images: [{ local_path: webImg, width: 1024, height: 1024 }],
+    }),
+  });
+
+  try {
+    // 1. Health 包含 providers 与 usage 且兼容原有字段
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleHealth(makeMockReq("GET", "/plugins/banana-canvas/health"), res);
+      const out = await done;
+      assert.equal(out.status, 200);
+      const data = out.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.providers.gflow.ok, true);
+      assert.equal(data.providers.gflow.dailyLimit, 60);
+      assert.equal(data.providers.geminiWeb.ok, true);
+      assert.equal(data.providers.localai.ok, true);
+      assert.equal(data.usage.gflow, 0);
+    }
+
+    // 2. Generate 触发 GFlow 限流 -> 自动接力 Gemini 网页端
+    let jobId = "";
+    {
+      const { res, done } = makeMockRes();
+      await rt.handlers.handleGenerate(
+        makeMockReq("POST", "/plugins/banana-canvas/generate", {
+          sessionId: "sess-multi",
+          provider: "auto",
+          prompt: "一只在月光下的白猫",
+          aspect: "1:1",
+        }),
+        res,
+      );
+      const out = await done;
+      assert.equal(out.status, 202);
+      jobId = out.json().job.id;
+    }
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    const job = rt.getJob(jobId);
+    assert.equal(job.status, "completed");
+    assert.equal(job.provider, "gemini-web");
+    assert.equal(job.fallbackFrom, "gflow");
+    assert.match(job.fallbackReason, /限流|配额/);
+
+    const st = rt.loadSessionState("sess-multi");
+    assert.equal(st.nodes.length, 1);
+    assert.equal(st.nodes[0].provider, "gemini-web");
+    assert.equal(st.nodes[0].fallbackFrom, "gflow");
+    assert.equal(rt.usageTracker.getTodayUsage()["gemini-web"], 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
