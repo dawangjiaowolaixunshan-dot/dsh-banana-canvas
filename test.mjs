@@ -517,7 +517,7 @@ test("client.js 语法有效并通过 window.__ModuleLoader__.load 正确导出"
   assert.deepEqual(Array.from(mod.inject), ["slots"]);
   assert.equal(typeof mod.apply, "function");
   assert.equal(typeof mod.buildBezierPath, "function");
-  assert.ok(Array.from(mod.QUICK_RECIPES).length >= 6);
+  assert.equal(mod.QUICK_RECIPES, undefined, "已移除多余的 QUICK_RECIPES 预设标签");
   assert.equal(Array.from(mod.PROVIDER_OPTIONS).length, 4);
   assert.equal(mod.formatProviderBadge("gflow", "nano3"), "Banana 3 · GFlow");
   assert.equal(mod.formatProviderBadge("gemini-web", "nano-banana-web"), "🌐 Gemini 网页");
@@ -529,6 +529,181 @@ test("client.js 语法有效并通过 window.__ModuleLoader__.load 正确导出"
     { x: 400, y: 100, cardWidth: 280, cardHeight: 320 },
   );
   assert.match(pathStr, /^M 280 160 C /);
+});
+
+test("client.js 注册 documentPreviews 与 sidebar.right.tab.document 接管常见图片格式", () => {
+  const source = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let loadedDef = null;
+  const sandbox = {
+    window: {
+      __ModuleLoader__: {
+        load(def) {
+          loadedDef = def;
+        },
+      },
+      location: { origin: "http://127.0.0.1:3000" },
+    },
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  vm.runInNewContext(source, sandbox, { filename: "client.js" });
+
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: (fn) => {
+      try { fn(); } catch {}
+    },
+    useRef: (init) => ({ current: init }),
+    useMemo: (fn) => fn(),
+    useCallback: (fn) => fn,
+  };
+  const mod = loadedDef.factory((id) => (id === "react" ? fakeReact : {}));
+
+  // 1. 直接 ctx.get("documentPreviews") 模式
+  const registeredDefs = [];
+  const registeredSlots = [];
+  const ctxDirect = {
+    get: (key) => {
+      if (key === "documentPreviews") {
+        return {
+          register: (def) => {
+            registeredDefs.push(def);
+            return () => {};
+          },
+        };
+      }
+      if (key === "sessions") {
+        return {
+          list: {
+            getSnapshot: () => ({
+              byId: { "sess-abc": { cwd: "/Users/demo/project" } },
+            }),
+          },
+        };
+      }
+      return null;
+    },
+    slots: {
+      inject: (_name, cb) => cb(),
+      register: (opts, comp) => {
+        registeredSlots.push({ opts, comp });
+        return () => {};
+      },
+    },
+    effect: (fn) => fn(),
+  };
+
+  mod.apply(ctxDirect);
+  assert.equal(registeredDefs.length, 1);
+  assert.equal(registeredDefs[0].id, "banana-canvas-image-doc");
+  assert.equal(registeredDefs[0].priority, "extension");
+  assert.equal(registeredDefs[0].loading, "renderer");
+  assert.equal(registeredDefs[0].wrap, false);
+  for (const ext of [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif"]) {
+    assert.ok(registeredDefs[0].extensions.includes(ext), `应接管 ${ext}`);
+    assert.ok(registeredDefs[0].binaryExtensions.includes(ext), `binaryExtensions 应包含 ${ext}`);
+  }
+
+  const docSlot = registeredSlots.find(
+    (s) => s.opts.name === "sidebar.right.tab.document" && s.opts.key === "banana-canvas-image-doc",
+  );
+  assert.ok(docSlot, "应注册 sidebar.right.tab.document 渲染器");
+  let loadedVersion = "";
+  const rendered = docSlot.comp({
+    resourceAddress: "dsh-resource://file/session/sess-abc/images/%E6%B5%8B%E8%AF%95.png",
+    content: {
+      revision: 3,
+      loaded: (v) => {
+        loadedVersion = v;
+      },
+    },
+  });
+  assert.equal(loadedVersion, "3");
+  assert.equal(rendered.props.initialImagePath, "/Users/demo/project/images/测试.png");
+  assert.equal(rendered.props.sessionId, "sess-abc");
+
+  // 2. 延迟 ctx.inject(["documentPreviews"], ...) 模式
+  const injectedDefs = [];
+  const ctxInject = {
+    get: () => null,
+    inject: (deps, cb) => {
+      if (deps.includes("documentPreviews")) {
+        cb({
+          get: (k) =>
+            k === "documentPreviews"
+              ? {
+                  register: (def) => {
+                    injectedDefs.push(def);
+                    return () => {};
+                  },
+                }
+              : null,
+          effect: (fn) => fn(),
+        });
+      }
+      return { dispose: () => {} };
+    },
+    slots: {
+      inject: (_name, cb) => cb(),
+      register: () => () => {},
+    },
+    effect: (fn) => fn(),
+  };
+  mod.apply(ctxInject);
+  assert.equal(injectedDefs.length, 1);
+  assert.equal(injectedDefs[0].id, "banana-canvas-image-doc");
+
+  // 3. file:// 与路径标准化
+  assert.equal(
+    mod.resolveDocumentImagePath(ctxDirect, { resourceAddress: "file:///Users/demo/%E5%9B%BE%E7%89%87.webp" }),
+    "/Users/demo/图片.webp",
+  );
+});
+
+test("POST /plugins/banana-canvas/upload 支持 localPath 直接登记本地图片且可安全读取", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-local-reg-"));
+  const externalDir = join(tmp, "external-photos");
+  mkdirSync(externalDir, { recursive: true });
+  const localImg = join(externalDir, "hero.png");
+  writeFileSync(localImg, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+  const rt = createBananaCanvasRuntime({ baseDir: join(tmp, "canvas-data") });
+  try {
+    // 1. 通过 localPath 直登本地图片
+    const { res, done } = makeMockRes();
+    await rt.handlers.handleUpload(
+      makeMockReq("POST", "/plugins/banana-canvas/upload", {
+        sessionId: "sess-local",
+        localPath: localImg,
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 200);
+    const data = out.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.path, localImg, "应直接登记原路径而非重复拷贝");
+    assert.equal(data.width, 1);
+    assert.equal(data.height, 1);
+    assert.match(data.url, /\/plugins\/banana-canvas\/file\?path=/);
+
+    // 2. /file 接口可以安全读取已登记的外部本地图片
+    const { res: fileRes, done: fileDone } = makeMockRes();
+    rt.handlers.handleFile(
+      makeMockReq("GET", `/plugins/banana-canvas/file?path=${encodeURIComponent(localImg)}`),
+      fileRes,
+    );
+    const fileOut = await fileDone;
+    assert.equal(fileOut.status, 200);
+    assert.equal(fileOut.headers["Content-Type"], "image/png");
+    assert.equal(fileOut.body.length, Buffer.from(TINY_PNG_BASE64, "base64").length);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 test("UsageTracker 计数、60 张上限判断与跨日自动归零", () => {

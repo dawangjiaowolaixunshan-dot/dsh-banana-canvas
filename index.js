@@ -769,6 +769,28 @@ export function createBananaCanvasRuntime({
     };
   }
 
+  function registerLocalImage(sessionId, rawPath, prefix = "local") {
+    const normalized = normalizeLocalPath(rawPath);
+    if (!normalized) throw new Error("无效的本地图片路径");
+    const ext = extname(normalized).toLowerCase();
+    if (!IMAGE_MIME_BY_EXT[ext]) throw new Error("仅支持导入 PNG/JPG/WebP/GIF/BMP/AVIF 图片");
+    if (!existsSync(normalized)) throw new Error(`图片文件不存在：${normalized}`);
+    const st = statSync(normalized);
+    if (!st.isFile()) throw new Error("目标路径不是普通文件");
+    ensureSessionDirs(sessionId);
+    registeredPaths.add(normalized);
+    const dims = readImageDimensionsFromFile(normalized);
+    const id = `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    return {
+      id,
+      path: normalized,
+      url: buildFileUrl(normalized),
+      width: dims.width,
+      height: dims.height,
+      fileName: basename(normalized),
+    };
+  }
+
   function copyLocalImageToAssets(sessionId, rawPath, prefix = "import") {
     const normalized = normalizeLocalPath(rawPath);
     if (!normalized) throw new Error("无效的本地图片路径");
@@ -1541,10 +1563,12 @@ export function createBananaCanvasRuntime({
       let saved;
       if (body.dataUrl) {
         saved = saveDataUrlToAssets(sessionId, body.dataUrl, "upload");
+      } else if (body.localPath) {
+        saved = registerLocalImage(sessionId, body.localPath, "local");
       } else if (body.path) {
         saved = copyLocalImageToAssets(sessionId, body.path, "import");
       } else {
-        return sendJson(res, 400, { ok: false, error: "请提供 dataUrl 或本地图片绝对路径" });
+        return sendJson(res, 400, { ok: false, error: "请提供 dataUrl、localPath 或本地图片绝对路径" });
       }
       return sendJson(res, 200, { ok: true, ...saved });
     } catch (err) {
@@ -1733,6 +1757,7 @@ export function createBananaCanvasRuntime({
     loadSessionState,
     enqueueSessionWrite,
     saveDataUrlToAssets,
+    registerLocalImage,
     copyLocalImageToAssets,
     checkHealth,
     startGenerateJob,
