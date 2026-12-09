@@ -92,7 +92,7 @@ function createFakeSpawn(outImagePath, { delayMs = 20, hang = false } = {}) {
         const payload = {
           status: "ok",
           model: "PAPER_VOLCANO",
-          project_id: "395f0fb0-0109-4e07-9d58-7fa40c07099d",
+          project_id: "00000000-0000-4000-8000-000000000001",
           images: [
             {
               local_path: outImagePath,

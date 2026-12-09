@@ -1914,7 +1914,7 @@ window.__ModuleLoader__.load({
           aspect: "1:1",
           count: 1,
           thinkingLevel: "",
-          projectId: "395f0fb0-0109-4e07-9d58-7fa40c07099d",
+          projectId: "",
           workspaceDir: "",
         });
         const [health, setHealth] = useState(null);

@@ -39,7 +39,7 @@ export const name = "dsh-banana-canvas";
 export const inject = ["commands"];
 
 export const DEFAULT_GFLOW_BIN = process.env.DSH_BANANA_GFLOW_BIN || join(homedir(), ".local", "bin", "gflow");
-export const DEFAULT_PROJECT_ID = "395f0fb0-0109-4e07-9d58-7fa40c07099d";
+export const DEFAULT_PROJECT_ID = String(process.env.DSH_BANANA_PROJECT_ID || "").trim();
 export const DEFAULT_BASE_DIR = join(homedir(), ".dsh", "banana-canvas");
 export const DEFAULT_GFLOW_DOWNLOAD_DIR = join(homedir(), "Downloads", "gflow-cli");
 
