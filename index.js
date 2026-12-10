@@ -79,6 +79,12 @@ export const SUPPORTED_MODELS = [
 
 export const SUPPORTED_ASPECTS = ["1:1", "16:9", "9:16", "4:3", "3:4"];
 export const SUPPORTED_THINKING_LEVELS = ["", "low", "medium", "high"];
+export const SUPPORTED_VIDEO_MODELS = [
+  { id: "omni-1.2-flash", label: "Omni 1.2 Flash", minDuration: 3, maxDuration: 15, maxEndFrameDuration: 10, defaultDuration: 5, default: true },
+  { id: "veo-lite", label: "Veo 3.1 Lite", allowedDurations: [4, 6, 8], defaultDuration: 6 },
+  { id: "omni-flash", label: "Omni Flash", allowedDurations: [4, 6, 8, 10], defaultDuration: 6 },
+];
+export const SUPPORTED_VIDEO_ASPECTS = ["16:9", "9:16"];
 
 const IMAGE_MIME_BY_EXT = {
   ".png": "image/png",
@@ -88,6 +94,17 @@ const IMAGE_MIME_BY_EXT = {
   ".gif": "image/gif",
   ".bmp": "image/bmp",
   ".avif": "image/avif",
+};
+
+const VIDEO_MIME_BY_EXT = {
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+};
+
+const MEDIA_MIME_BY_EXT = {
+  ...IMAGE_MIME_BY_EXT,
+  ...VIDEO_MIME_BY_EXT,
 };
 
 const EXT_BY_MIME = {
@@ -284,10 +301,10 @@ export function isSubPath(parentDir, candidatePath) {
 
 export function isPathAllowedForRead(rawPath, { baseDir = DEFAULT_BASE_DIR, allowedRoots = [], registeredPaths = new Set() } = {}) {
   const normalized = normalizeLocalPath(rawPath);
-  if (!normalized) return { ok: false, reason: "无效的图片路径" };
+  if (!normalized) return { ok: false, reason: "无效的媒体路径" };
   const ext = extname(normalized).toLowerCase();
-  const mime = IMAGE_MIME_BY_EXT[ext];
-  if (!mime) return { ok: false, reason: "仅允许读取常见图片格式文件" };
+  const mime = MEDIA_MIME_BY_EXT[ext];
+  if (!mime) return { ok: false, reason: "仅允许读取常见图片或视频格式文件" };
 
   if (registeredPaths && registeredPaths.has(normalized)) {
     return { ok: true, path: normalized, mime };
@@ -303,11 +320,12 @@ export function isPathAllowedForRead(rawPath, { baseDir = DEFAULT_BASE_DIR, allo
 
 export function createDefaultState(sessionId = "default") {
   return {
-    version: 1,
+    version: 2,
     sessionId: sanitizeSessionId(sessionId),
     viewport: { x: 40, y: 40, zoom: 1 },
     nodes: [],
     edges: [],
+    frames: [],
     settings: {
       provider: "auto",
       localaiPreset: "qwen21",
@@ -487,6 +505,82 @@ export function buildGflowArgs({
   return args;
 }
 
+export function normalizeVideoModel(raw) {
+  const s = String(raw || "omni-1.2-flash").trim().toLowerCase();
+  const map = {
+    "omni-1.2-flash": "omni-1.2-flash",
+    "omni1.2-flash": "omni-1.2-flash",
+    "omni-1.2": "omni-1.2-flash",
+    "veo-lite": "veo-lite",
+    "veo-3.1-lite": "veo-lite",
+    "veo3.1-lite": "veo-lite",
+    "omni-flash": "omni-flash",
+  };
+  return map[s] || "omni-1.2-flash";
+}
+
+export function normalizeVideoAspect(raw) {
+  const s = String(raw || "16:9").trim();
+  return SUPPORTED_VIDEO_ASPECTS.includes(s) ? s : "16:9";
+}
+
+export function normalizeVideoDuration(raw, model = "omni-1.2-flash", hasEndFrame = false) {
+  const normalizedModel = normalizeVideoModel(model);
+  const parsed = Number.parseInt(String(raw ?? ""), 10);
+  if (normalizedModel === "veo-lite") {
+    const allowed = [4, 6, 8];
+    if (!Number.isFinite(parsed)) return 6;
+    return allowed.reduce((best, cur) => (Math.abs(cur - parsed) < Math.abs(best - parsed) ? cur : best), allowed[0]);
+  }
+  if (normalizedModel === "omni-flash") {
+    const allowed = [4, 6, 8, 10];
+    if (!Number.isFinite(parsed)) return 6;
+    return allowed.reduce((best, cur) => (Math.abs(cur - parsed) < Math.abs(best - parsed) ? cur : best), allowed[0]);
+  }
+  // omni-1.2-flash: 3~15s，带尾帧最多 10s
+  const maxDur = hasEndFrame ? 10 : 15;
+  if (!Number.isFinite(parsed)) return 5;
+  return Math.max(3, Math.min(maxDur, parsed));
+}
+
+export function buildGflowVideoArgs({
+  prompt = "",
+  startImagePath = "",
+  endImagePath = "",
+  model = "omni-1.2-flash",
+  aspect = "16:9",
+  duration = 5,
+  projectId = "",
+} = {}) {
+  const cleanStart = String(startImagePath || "").trim();
+  if (!cleanStart) throw new Error("缺少首帧图片路径 startImagePath");
+  const cleanEnd = String(endImagePath || "").trim();
+  const cleanPrompt = String(prompt || "").trim();
+  if (!cleanPrompt) throw new Error("视频动作描述不能为空");
+
+  const normalizedModel = normalizeVideoModel(model);
+  const normalizedAspect = normalizeVideoAspect(aspect);
+  const normalizedDuration = normalizeVideoDuration(duration, normalizedModel, Boolean(cleanEnd));
+  const cleanProjectId = String(projectId || "").trim();
+
+  return [
+    "video",
+    "i2v",
+    "--initial-frame",
+    cleanStart,
+    ...(cleanEnd ? ["--end-frame", cleanEnd] : []),
+    cleanPrompt,
+    "--model",
+    normalizedModel,
+    "--aspect",
+    normalizedAspect,
+    "--duration",
+    String(normalizedDuration),
+    ...(cleanProjectId ? ["--project", cleanProjectId] : []),
+    "--json",
+  ];
+}
+
 export function parseGflowJsonOutput(stdout) {
   const raw = String(stdout || "").trim();
   if (!raw) return null;
@@ -649,7 +743,10 @@ export function createBananaCanvasRuntime({
   revealFn = defaultRevealFile,
   allowedRoots = [],
   execGflow = null,
+  execGflowVideo = null,
   execCutout = null,
+  execZip = null,
+  downloadsDir = join(homedir(), "Downloads"),
   execGeminiWeb = null,
   execChatGptWeb = null,
   execOpenAiCompat = null,
@@ -688,6 +785,10 @@ export function createBananaCanvasRuntime({
         const p = normalizeLocalPath(node.imagePath);
         if (p) registeredPaths.add(p);
       }
+      if (node?.videoPath) {
+        const p = normalizeLocalPath(node.videoPath);
+        if (p) registeredPaths.add(p);
+      }
       if (node?.annotatedPath) {
         const p = normalizeLocalPath(node.annotatedPath);
         if (p) registeredPaths.add(p);
@@ -717,6 +818,7 @@ export function createBananaCanvasRuntime({
         viewport: { ...base.viewport, ...(parsed?.viewport || {}) },
         nodes: Array.isArray(parsed?.nodes) ? parsed.nodes : [],
         edges: Array.isArray(parsed?.edges) ? parsed.edges : [],
+        frames: Array.isArray(parsed?.frames) ? parsed.frames : [],
         settings: {
           ...base.settings,
           projectId: defaultProjectId,
@@ -953,6 +1055,8 @@ export function createBananaCanvasRuntime({
       version: gflowInfo.version,
       models: SUPPORTED_MODELS,
       aspects: SUPPORTED_ASPECTS,
+      videoModels: SUPPORTED_VIDEO_MODELS,
+      videoAspects: SUPPORTED_VIDEO_ASPECTS,
       defaultProjectId,
       capabilities: {
         localCutout: Boolean(cutoutBin && existsSync(cutoutBin)),
@@ -986,6 +1090,8 @@ export function createBananaCanvasRuntime({
       thinkingLevel: job.thinkingLevel,
       projectId: job.projectId,
       sourceNodeId: job.sourceNodeId,
+      endNodeId: job.endNodeId || "",
+      duration: job.duration || 0,
       refNodeIds: job.refNodeIds,
       scale: job.scale,
       createdAt: job.createdAt,
@@ -1617,6 +1723,485 @@ export function createBananaCanvasRuntime({
     return [];
   }
 
+  function extractOutputVideos(parsed) {
+    if (!parsed || typeof parsed !== "object") return [];
+    if (parsed.video && (parsed.video.local_path || parsed.video.path)) {
+      return [parsed.video];
+    }
+    if (Array.isArray(parsed.videos) && parsed.videos.length > 0) {
+      return parsed.videos.filter((v) => v && (v.local_path || v.path));
+    }
+    if (parsed.local_path || parsed.path) {
+      return [parsed];
+    }
+    return [];
+  }
+
+  function runVideoGflowSubprocess(job, args, signal) {
+    return new Promise((resolvePromise, rejectPromise) => {
+      if (signal?.aborted) {
+        rejectPromise(new Error("用户已取消任务"));
+        return;
+      }
+      appendJobLog(job, `启动视频通道 GFlow：gflow ${args.slice(0, 3).join(" ")}`);
+      let stdout = "";
+      let stderr = "";
+      let child;
+      try {
+        child = spawnFn(gflowBin, args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env },
+        });
+      } catch (err) {
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+
+      activeProcs.set(job.id, child);
+      const onAbort = () => {
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+      };
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+      child.stdout?.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        stdout += text;
+        appendJobLog(job, text);
+      });
+      child.stderr?.on("data", (chunk) => {
+        const text = chunk.toString("utf8");
+        stderr += text;
+        appendJobLog(job, text);
+      });
+
+      child.on("error", (err) => {
+        activeProcs.delete(job.id);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+      });
+
+      child.on("close", (code) => {
+        activeProcs.delete(job.id);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (job.status === "cancelled" || signal?.aborted) {
+          rejectPromise(new Error("用户已取消任务"));
+          return;
+        }
+        const parsed = parseGflowJsonOutput(stdout);
+        const rawVideos = extractOutputVideos(parsed);
+        if (code !== 0 || rawVideos.length === 0) {
+          const detail =
+            parsed?.error ||
+            parsed?.message ||
+            stderr.trim().split(/\r?\n/).slice(-3).join(" | ") ||
+            `gflow video 退出码 ${code}`;
+          rejectPromise(new Error(detail));
+          return;
+        }
+        resolvePromise({
+          ok: true,
+          provider: "gflow",
+          model: job.model,
+          project_id: String(parsed?.project_id || job.projectId || ""),
+          videos: rawVideos,
+        });
+      });
+    });
+  }
+
+  async function persistVideoOutputsToCanvas(job, result) {
+    const rawVideos = extractOutputVideos(result);
+    if (rawVideos.length === 0) {
+      throw new Error("未收到任何有效生成视频");
+    }
+    const outputs = rawVideos.map((vid) => {
+      const normalizedPath = normalizeLocalPath(vid.local_path || vid.path || "");
+      if (normalizedPath) registeredPaths.add(normalizedPath);
+      return {
+        path: normalizedPath,
+        url: normalizedPath ? buildFileUrl(normalizedPath) : "",
+        duration: Number(vid.duration || job.duration || 5),
+        mediaName: String(vid.media_name || vid.media_id || vid.id || ""),
+        projectId: String(result?.project_id || job.projectId || ""),
+      };
+    });
+
+    job.outputs = outputs;
+    const createdIds = [];
+    await enqueueSessionWrite(job.sessionId, (state) => {
+      const parentNode = job.sourceNodeId
+        ? state.nodes.find((n) => n.id === job.sourceNodeId) || null
+        : null;
+      const isPortrait = job.aspect === "9:16";
+      const cardWidth = isPortrait ? 240 : 340;
+      const cardHeight = isPortrait ? 408 : 230;
+      const positions = computeNextNodePositions(
+        state.nodes,
+        parentNode,
+        outputs.length,
+        cardWidth,
+        cardHeight,
+      );
+
+      for (let i = 0; i < outputs.length; i++) {
+        const out = outputs[i];
+        const nodeId = `video-${Date.now()}-${randomUUID().slice(0, 6)}`;
+        const node = {
+          id: nodeId,
+          kind: "video",
+          mode: "i2v",
+          title: (job.prompt || "图生视频").slice(0, 32),
+          videoPath: out.path,
+          imagePath: "",
+          url: out.url,
+          mediaName: out.mediaName,
+          duration: out.duration,
+          model: job.model,
+          provider: "gflow",
+          aspect: job.aspect,
+          width: isPortrait ? 720 : 1280,
+          height: isPortrait ? 1280 : 720,
+          x: positions[i].x,
+          y: positions[i].y,
+          cardWidth,
+          cardHeight,
+          prompt: job.prompt,
+          projectId: out.projectId || job.projectId,
+          parentId: job.sourceNodeId || "",
+          parentNodeId: job.sourceNodeId || "",
+          endParentId: job.endNodeId || "",
+          createdAt: Date.now(),
+        };
+        state.nodes.push(node);
+        createdIds.push(nodeId);
+
+        if (job.sourceNodeId) {
+          state.edges.push({
+            id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
+            from: job.sourceNodeId,
+            to: nodeId,
+            kind: "video",
+            role: "start",
+            prompt: job.prompt,
+            model: job.model,
+            provider: "gflow",
+            createdAt: Date.now(),
+          });
+        }
+        if (job.endNodeId && job.endNodeId !== job.sourceNodeId) {
+          state.edges.push({
+            id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
+            from: job.endNodeId,
+            to: nodeId,
+            kind: "video",
+            role: "end",
+            prompt: job.prompt,
+            model: job.model,
+            provider: "gflow",
+            createdAt: Date.now(),
+          });
+        }
+      }
+      return state;
+    });
+
+    job.createdNodeIds = createdIds;
+    job.status = "completed";
+    job.finishedAt = Date.now();
+    appendJobLog(job, `视频生成完成，新增 ${createdIds.length} 个视频节点`);
+  }
+
+  async function runVideoGflowJob(job, args) {
+    const controller = new AbortController();
+    activeControllers.set(job.id, controller);
+    job.status = "running";
+    job.startedAt = Date.now();
+    try {
+      const result =
+        typeof execGflowVideo === "function"
+          ? await execGflowVideo({ job, args, signal: controller.signal })
+          : await runVideoGflowSubprocess(job, args, controller.signal);
+      if (job.status === "cancelled" || controller.signal.aborted) {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || Date.now();
+        return serializeJob(job);
+      }
+      await persistVideoOutputsToCanvas(job, result);
+    } catch (err) {
+      if (job.status === "cancelled" || controller.signal.aborted) {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || Date.now();
+      } else {
+        job.status = "failed";
+        job.finishedAt = Date.now();
+        job.error = `视频生成失败：${err instanceof Error ? err.message : String(err)}`;
+        appendJobLog(job, job.error);
+      }
+    } finally {
+      activeControllers.delete(job.id);
+    }
+    return serializeJob(job);
+  }
+
+  function startVideoJob(payload = {}) {
+    const sessionId = sanitizeSessionId(payload.sessionId || "default");
+    const state = loadSessionState(sessionId);
+    const startNodeId = String(payload.startNodeId || payload.sourceNodeId || "").trim();
+    const endNodeId = String(payload.endNodeId || "").trim();
+    const startNode = startNodeId ? state.nodes.find((n) => n.id === startNodeId) || null : null;
+    const endNode = endNodeId ? state.nodes.find((n) => n.id === endNodeId) || null : null;
+
+    const rawStart = String(payload.startImagePath || startNode?.imagePath || "").trim();
+    if (!rawStart) throw new Error("缺少首帧图片路径");
+    const startCheck = isPathAllowedForRead(rawStart, { baseDir, allowedRoots, registeredPaths });
+    if (!startCheck.ok) throw new Error(startCheck.reason);
+    if (!existsSync(startCheck.path)) throw new Error("首帧图片文件不存在");
+
+    let cleanEndPath = "";
+    const rawEnd = String(payload.endImagePath || endNode?.imagePath || "").trim();
+    if (rawEnd) {
+      const endCheck = isPathAllowedForRead(rawEnd, { baseDir, allowedRoots, registeredPaths });
+      if (!endCheck.ok) throw new Error(endCheck.reason);
+      if (!existsSync(endCheck.path)) throw new Error("尾帧图片文件不存在");
+      cleanEndPath = endCheck.path;
+    }
+
+    const prompt = String(payload.prompt || "").trim();
+    if (!prompt) throw new Error("视频动作描述不能为空");
+
+    const model = normalizeVideoModel(payload.model || "omni-1.2-flash");
+    const aspect = normalizeVideoAspect(payload.aspect || "16:9");
+    const duration = normalizeVideoDuration(payload.duration ?? 5, model, Boolean(cleanEndPath));
+    const projectId =
+      payload.projectId !== undefined
+        ? String(payload.projectId || "").trim()
+        : String(state.settings?.projectId || defaultProjectId).trim();
+
+    const args = buildGflowVideoArgs({
+      prompt,
+      startImagePath: startCheck.path,
+      endImagePath: cleanEndPath,
+      model,
+      aspect,
+      duration,
+      projectId,
+    });
+
+    const jobId = `video-${Date.now()}-${randomUUID().slice(0, 8)}`;
+    const job = {
+      id: jobId,
+      sessionId,
+      type: "video",
+      mode: "i2v",
+      status: "queued",
+      requestedProvider: "gflow",
+      provider: "gflow",
+      localaiPreset: "",
+      openaiProfileId: "",
+      fallbackFrom: "",
+      fallbackReason: "",
+      prompt,
+      finalPrompt: prompt,
+      model,
+      aspect,
+      duration,
+      count: 1,
+      thinkingLevel: "",
+      projectId,
+      sourceNodeId: startNodeId,
+      endNodeId,
+      refNodeIds: endNodeId ? [endNodeId] : [],
+      scale: "",
+      createdAt: Date.now(),
+      startedAt: 0,
+      finishedAt: 0,
+      logs: [],
+      outputs: [],
+      createdNodeIds: [],
+      error: null,
+    };
+    jobs.set(jobId, job);
+
+    const runPromise = runVideoGflowJob(job, args);
+    job._promise = runPromise;
+    return { job: serializeJob(job), promise: runPromise };
+  }
+
+  function buildCanvasSummary(sessionId) {
+    const safeId = sanitizeSessionId(sessionId || "default");
+    const state = loadSessionState(safeId);
+    const activeJobs = listJobs(safeId).filter((j) => j.status === "queued" || j.status === "running");
+    const nodes = (state.nodes || []).map((n) => ({
+      id: n.id,
+      kind: n.kind || "image",
+      title: n.title || "",
+      path: n.kind === "video" ? n.videoPath || "" : n.imagePath || "",
+      width: Number(n.width) || 0,
+      height: Number(n.height) || 0,
+      x: Number(n.x) || 0,
+      y: Number(n.y) || 0,
+      cardWidth: Number(n.cardWidth) || 280,
+      cardHeight: Number(n.cardHeight) || 280,
+      model: n.model || "",
+      provider: n.provider || "",
+      duration: Number(n.duration) || 0,
+      isRef: Boolean(n.isRef),
+      isCutout: Boolean(n.isCutout),
+      pixelLocked: Boolean(n.pixelLocked),
+      parentId: n.parentId || n.parentNodeId || "",
+      endParentId: n.endParentId || "",
+    }));
+    const frames = (state.frames || []).map((f) => ({
+      id: f.id,
+      title: f.title || "画板",
+      x: Number(f.x) || 0,
+      y: Number(f.y) || 0,
+      width: Number(f.width) || 400,
+      height: Number(f.height) || 320,
+      color: f.color || "",
+    }));
+    const edges = (state.edges || []).map((e) => ({
+      id: e.id,
+      from: e.from,
+      to: e.to,
+      kind: e.kind || "parent",
+      role: e.role || "",
+    }));
+    return {
+      sessionId: safeId,
+      nodeCount: nodes.length,
+      imageCount: nodes.filter((n) => n.kind !== "video").length,
+      videoCount: nodes.filter((n) => n.kind === "video").length,
+      frameCount: frames.length,
+      edgeCount: edges.length,
+      activeJobCount: activeJobs.length,
+      nodes,
+      frames,
+      edges,
+      activeJobs,
+    };
+  }
+
+  async function arrangeCanvasNodes(sessionId, { nodeIds = [], cols = 0, gapX = 56, gapY = 56, startX = 100, startY = 100 } = {}) {
+    const safeId = sanitizeSessionId(sessionId || "default");
+    const targetSet = Array.isArray(nodeIds) && nodeIds.length > 0 ? new Set(nodeIds.map((x) => String(x))) : null;
+    let arrangedCount = 0;
+
+    const updatedState = await enqueueSessionWrite(safeId, (state) => {
+      const targets = targetSet
+        ? state.nodes.filter((n) => targetSet.has(n.id))
+        : [...state.nodes];
+      if (targets.length === 0) return state;
+
+      // 保持稳定顺序（按当前 y 再 x，或创建时间）
+      targets.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0));
+
+      const colCount =
+        Number(cols) > 0
+          ? Number(cols)
+          : Math.min(4, Math.max(2, Math.ceil(Math.sqrt(targets.length))));
+
+      let curX = startX;
+      let curY = startY;
+      let rowMaxH = 0;
+      const posById = new Map();
+
+      for (let i = 0; i < targets.length; i++) {
+        const n = targets[i];
+        const colIdx = i % colCount;
+        if (colIdx === 0 && i > 0) {
+          curX = startX;
+          curY += rowMaxH + gapY;
+          rowMaxH = 0;
+        }
+        const cw = Number(n.cardWidth) || 280;
+        let ch = Number(n.cardHeight) || 280;
+        if (n.kind !== "video" && Number(n.width) > 0 && Number(n.height) > 0) {
+          ch = Math.max(120, Math.min(480, Math.round(cw * (Number(n.height) / Number(n.width)))));
+        }
+        posById.set(n.id, { x: Math.round(curX), y: Math.round(curY) });
+        curX += cw + gapX;
+        rowMaxH = Math.max(rowMaxH, ch);
+      }
+
+      arrangedCount = posById.size;
+      state.nodes = state.nodes.map((n) => {
+        const pos = posById.get(n.id);
+        return pos ? { ...n, x: pos.x, y: pos.y } : n;
+      });
+      return state;
+    });
+
+    return { ok: true, nodes: updatedState.nodes, arrangedCount };
+  }
+
+  async function exportNodesToZip({ sessionId = "default", nodeIds = [], title = "banana-canvas-export", reveal = true } = {}) {
+    const safeId = sanitizeSessionId(sessionId);
+    const state = loadSessionState(safeId);
+    const idSet = Array.isArray(nodeIds) && nodeIds.length > 0 ? new Set(nodeIds.map((x) => String(x))) : null;
+    const selectedNodes = idSet
+      ? state.nodes.filter((n) => idSet.has(n.id))
+      : state.nodes;
+
+    if (selectedNodes.length === 0) {
+      return { ok: false, status: 400, error: "没有可导出的画布节点" };
+    }
+
+    const filePaths = [];
+    for (const n of selectedNodes) {
+      const rawPath = n.kind === "video" ? n.videoPath : n.imagePath;
+      if (!rawPath) continue;
+      const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+      if (!check.ok) {
+        return { ok: false, status: 403, error: check.reason };
+      }
+      if (!existsSync(check.path)) {
+        return { ok: false, status: 404, error: `素材文件不存在：${basename(check.path)}` };
+      }
+      if (!filePaths.includes(check.path)) {
+        filePaths.push(check.path);
+      }
+    }
+
+    if (filePaths.length === 0) {
+      return { ok: false, status: 400, error: "选中节点不包含可导出的本地文件" };
+    }
+
+    const safeTitle =
+      String(title || "banana-canvas-export")
+        .trim()
+        .replace(/[\/\\:*?"<>|\s]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, 48) || "banana-canvas-export";
+    const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    mkdirSync(downloadsDir, { recursive: true });
+    const zipPath = join(downloadsDir, `${safeTitle}-${ts}.zip`);
+
+    if (typeof execZip === "function") {
+      await execZip({ zipPath, filePaths, title: safeTitle });
+    } else {
+      await new Promise((resolvePromise, rejectPromise) => {
+        execFileFn("zip", ["-j", zipPath, ...filePaths], { timeout: 30_000 }, (err, _stdout, stderr) => {
+          if (err) {
+            rejectPromise(new Error(String(stderr || err.message || "打包 ZIP 失败").trim()));
+          } else {
+            resolvePromise();
+          }
+        });
+      });
+    }
+
+    if (reveal !== false) {
+      try {
+        await revealFn(zipPath);
+      } catch {}
+    }
+
+    return { ok: true, status: 200, zipPath, fileCount: filePaths.length };
+  }
+
   function cancelJob(jobId) {
     const job = jobs.get(String(jobId || ""));
     if (!job) return { ok: false, error: "未找到对应的任务" };
@@ -1697,6 +2282,7 @@ export function createBananaCanvasRuntime({
           viewport: body.viewport && typeof body.viewport === "object" ? body.viewport : current.viewport,
           nodes: Array.isArray(body.nodes) ? body.nodes : current.nodes,
           edges: Array.isArray(body.edges) ? body.edges : current.edges,
+          frames: Array.isArray(body.frames) ? body.frames : current.frames,
           settings:
             body.settings && typeof body.settings === "object"
               ? { ...current.settings, ...body.settings }
@@ -1751,18 +2337,65 @@ export function createBananaCanvasRuntime({
     const rawPath = parsedUrl.searchParams.get("path") || "";
     const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
     if (!check.ok) return sendText(403, check.reason);
-    if (!existsSync(check.path)) return sendText(404, "图片文件不存在");
+    if (!existsSync(check.path)) return sendText(404, "媒体文件不存在");
     try {
       const st = statSync(check.path);
       if (!st.isFile()) return sendText(403, "目标不是有效文件");
+      const totalSize = st.size;
+      const rangeHeader = String(req.headers?.range || "").trim();
+
+      if (rangeHeader && /^bytes=/i.test(rangeHeader)) {
+        const rangeSpec = rangeHeader.replace(/^bytes=/i, "").split(",")[0].trim();
+        const [rawStart, rawEnd] = rangeSpec.split("-");
+        let start;
+        let end;
+        if (rawStart === "" && rawEnd !== "") {
+          const suffixLen = Number.parseInt(rawEnd, 10);
+          if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+            res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+            res.end();
+            return;
+          }
+          start = Math.max(0, totalSize - suffixLen);
+          end = totalSize - 1;
+        } else {
+          start = Number.parseInt(rawStart, 10);
+          end = rawEnd === "" ? totalSize - 1 : Number.parseInt(rawEnd, 10);
+        }
+
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(end) ||
+          start < 0 ||
+          end >= totalSize ||
+          start > end
+        ) {
+          res.writeHead(416, { "Content-Range": `bytes */${totalSize}` });
+          res.end();
+          return;
+        }
+
+        const chunkLen = end - start + 1;
+        res.writeHead(206, {
+          "Content-Type": check.mime,
+          "Content-Range": `bytes ${start}-${end}/${totalSize}`,
+          "Accept-Ranges": "bytes",
+          "Content-Length": String(chunkLen),
+          "Cache-Control": "private, max-age=3600",
+        });
+        createReadStream(check.path, { start, end }).pipe(res);
+        return;
+      }
+
       res.writeHead(200, {
         "Content-Type": check.mime,
-        "Content-Length": String(st.size),
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(totalSize),
         "Cache-Control": "private, max-age=3600",
       });
       createReadStream(check.path).pipe(res);
     } catch (err) {
-      return sendText(500, `读取图片失败：${err instanceof Error ? err.message : String(err)}`);
+      return sendText(500, `读取媒体文件失败：${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -2096,6 +2729,70 @@ export function createBananaCanvasRuntime({
     }
   }
 
+  async function handleVideo(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const { job } = startVideoJob(body);
+      return sendJson(res, 202, { ok: true, job });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  function handleSummary(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "GET") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const sessionId = sanitizeSessionId(parsedUrl.searchParams.get("sessionId") || "default");
+    return sendJson(res, 200, { ok: true, summary: buildCanvasSummary(sessionId) });
+  }
+
+  async function handleArrange(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const sessionId = sanitizeSessionId(body.sessionId || "default");
+      const result = await arrangeCanvasNodes(sessionId, {
+        nodeIds: Array.isArray(body.nodeIds) ? body.nodeIds : [],
+        cols: Number(body.cols) || 0,
+      });
+      return sendJson(res, 200, result);
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
+  async function handleExportZip(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const result = await exportNodesToZip({
+        sessionId: body.sessionId || "default",
+        nodeIds: Array.isArray(body.nodeIds) ? body.nodeIds : [],
+        title: body.title || "banana-canvas-export",
+        reveal: body.reveal !== false,
+      });
+      return sendJson(res, result.status || (result.ok ? 200 : 400), {
+        ok: result.ok,
+        ...(result.ok ? { zipPath: result.zipPath, fileCount: result.fileCount } : { error: result.error }),
+      });
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   function getRoutes() {
     return [
       { kind: "exact", path: "/plugins/banana-canvas/health", handler: (req, res) => void handleHealth(req, res) },
@@ -2105,9 +2802,12 @@ export function createBananaCanvasRuntime({
         handler: (req, res) => void handleProvidersConfig(req, res),
       },
       { kind: "exact", path: "/plugins/banana-canvas/state", handler: (req, res) => void handleState(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/summary", handler: (req, res) => void handleSummary(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/arrange", handler: (req, res) => void handleArrange(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/upload", handler: (req, res) => void handleUpload(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/file", handler: (req, res) => void handleFile(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/generate", handler: (req, res) => void handleGenerate(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/video", handler: (req, res) => void handleVideo(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/cutout", handler: (req, res) => void handleCutout(req, res) },
       {
         kind: "exact",
@@ -2118,6 +2818,7 @@ export function createBananaCanvasRuntime({
       { kind: "exact", path: "/plugins/banana-canvas/jobs", handler: (req, res) => void handleJobs(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/job/cancel", handler: (req, res) => void handleJobCancel(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/upscale", handler: (req, res) => void handleUpscale(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/export-zip", handler: (req, res) => void handleExportZip(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/reveal", handler: (req, res) => void handleReveal(req, res) },
       {
         kind: "exact",
@@ -2153,7 +2854,11 @@ export function createBananaCanvasRuntime({
     copyLocalImageToAssets,
     checkHealth,
     startGenerateJob,
+    startVideoJob,
     startUpscaleJob,
+    buildCanvasSummary,
+    arrangeCanvasNodes,
+    exportNodesToZip,
     cancelJob,
     getJob,
     listJobs,
@@ -2162,15 +2867,19 @@ export function createBananaCanvasRuntime({
     handlers: {
       handleHealth,
       handleState,
+      handleSummary,
+      handleArrange,
       handleUpload,
       handleFile,
       handleGenerate,
+      handleVideo,
       handleCutout,
       handleStitchSave,
       handleJob,
       handleJobs,
       handleJobCancel,
       handleUpscale,
+      handleExportZip,
       handleReveal,
       handleSaveToWorkspace,
     },
@@ -2210,10 +2919,16 @@ function mountRoutes(scope, webServer, runtime) {
 export function apply(ctx, config = {}) {
   if (config?.enabled === false) return;
 
-  const runtime = createBananaCanvasRuntime({
-    gflowBin: config?.gflowBin || DEFAULT_GFLOW_BIN,
-    defaultProjectId: config?.defaultProjectId ?? DEFAULT_PROJECT_ID,
-  });
+  const runtime =
+    config?.runtime ||
+    createBananaCanvasRuntime({
+      baseDir: config?.baseDir || DEFAULT_BASE_DIR,
+      gflowBin: config?.gflowBin || DEFAULT_GFLOW_BIN,
+      defaultProjectId: config?.defaultProjectId ?? DEFAULT_PROJECT_ID,
+      execGflow: typeof config?.execGflow === "function" ? config.execGflow : null,
+      execGflowVideo: typeof config?.execGflowVideo === "function" ? config.execGflowVideo : null,
+      execZip: typeof config?.execZip === "function" ? config.execZip : null,
+    });
 
   if (typeof ctx?.effect === "function") {
     ctx.effect(() => () => runtime.dispose());
@@ -2237,8 +2952,9 @@ export function apply(ctx, config = {}) {
     try {
       const disposeCmd = commandsSvc.register({
         name: "canvas",
-        description: "打开 Banana 无限画布，或直接生图（/canvas gen <提示词> | /canvas status）",
-        input: { hint: "[留空提示入口 | gen <提示词> | status]" },
+        description:
+          "打开 Banana 无限画布，或执行生图/套图/排版命令（/canvas gen | batch | list | arrange | status）",
+        input: { hint: "[留空 | gen <提示词> | batch [--aspects 1:1,3:4,16:9] <提示词> | list | arrange | status]" },
         handler: async (invocation) => {
           const raw = String(invocation?.rawInput ?? invocation?.input ?? "").trim();
           const sessionId = sanitizeSessionId(
@@ -2251,7 +2967,10 @@ export function apply(ctx, config = {}) {
           if (!raw) {
             return [
               "请点击右侧栏 **「Banana 画布」** 页签，或点击会话顶部操作栏的 **「🍌 画布」** 按钮展开无限画布。",
-              "- `/canvas gen <提示词>`：直接调用本机 Nano Banana 3 生图并自动贴入当前画布",
+              "- `/canvas gen <提示词>`：直接生图并自动贴入当前画布",
+              "- `/canvas batch [--aspects 1:1,3:4,16:9] <提示词>`：一键并发生成多比例套图并自动网格排版",
+              "- `/canvas list`：列出当前会话画布全部图片与视频节点清单",
+              "- `/canvas arrange`：一键网格整齐排布当前画布所有节点",
               "- `/canvas status`：查看当前会话画布的节点数、连线数与运行中任务",
             ].join("\n");
           }
@@ -2262,17 +2981,94 @@ export function apply(ctx, config = {}) {
               .listJobs(sessionId)
               .filter((j) => j.status === "queued" || j.status === "running");
             const refCount = state.nodes.filter((n) => Boolean(n.isRef)).length;
+            const videoCount = state.nodes.filter((n) => n.kind === "video").length;
+            const frameCount = Array.isArray(state.frames) ? state.frames.length : 0;
             const health = await runtime.checkHealth();
             const p = health.providers || {};
             const u = health.usage || { gflow: 0, "gemini-web": 0, localai: 0, gflowLimit: DEFAULT_GFLOW_DAILY_LIMIT };
             return [
               `**Banana 画布状态（会话：${sessionId}）**`,
-              `- 画布图像节点：${state.nodes.length} 张`,
+              `- 画布图像节点：${state.nodes.length - videoCount} 张（视频节点：${videoCount} 段，画板分组框：${frameCount} 个）`,
               `- 血缘与参考连线：${state.edges.length} 条`,
               `- 已标记参考图：${refCount} 张`,
-              `- 运行中生图任务：${activeJobs.length} 个`,
+              `- 运行中任务：${activeJobs.length} 个`,
               `- 通道状态：GFlow ${p.gflow?.ok ? "✅ 在线" : "⚠️ 离线"}（今日 ${u.gflow}/${u.gflowLimit}）｜Gemini 网页端 ${p.geminiWeb?.ok ? "✅ 在线" : "⚠️ 离线"}（今日 ${u["gemini-web"] || 0}）｜本地 LocalAI ${p.localai?.ok ? "✅ 就绪" : "⚠️ 未就绪"}（今日 ${u.localai || 0}）`,
             ].join("\n");
+          }
+
+          if (/^list$/i.test(raw)) {
+            const summary = runtime.buildCanvasSummary(sessionId);
+            if (summary.nodes.length === 0) {
+              return `当前会话（${sessionId}）画布为空。可用 \`/canvas gen <提示词>\` 或拖入图片开始创作。`;
+            }
+            const lines = [
+              `**Banana 画布节点清单（会话：${sessionId}，共 ${summary.nodes.length} 个节点，${summary.frameCount} 个画板）**`,
+            ];
+            summary.nodes.forEach((n, idx) => {
+              const typeBadge = n.kind === "video" ? "🎬 视频" : n.isCutout ? "✂️ 透明底" : "🖼️ 图片";
+              const extra = n.kind === "video" && n.duration ? ` (${n.duration}s)` : n.width && n.height ? ` (${n.width}×${n.height})` : "";
+              lines.push(`${idx + 1}. [${typeBadge}] **${n.title || n.id}**${extra} — \`${n.path || "(无路径)"}\``);
+            });
+            return lines.join("\n");
+          }
+
+          if (/^arrange$/i.test(raw)) {
+            const arranged = await runtime.arrangeCanvasNodes(sessionId);
+            if (!arranged.arrangedCount) {
+              return `当前会话（${sessionId}）画布暂无可排布的节点。`;
+            }
+            return `已为当前会话（${sessionId}）自动网格对齐排布 **${arranged.arrangedCount}** 个画布节点并落盘保存。`;
+          }
+
+          const batchMatch = raw.match(/^batch\s+([\s\S]+)$/i);
+          if (batchMatch) {
+            let rest = batchMatch[1].trim();
+            let aspects = ["1:1", "3:4", "16:9"];
+            const aspectFlag = rest.match(/--aspects(?:=|\s+)([^\s]+)/i);
+            if (aspectFlag) {
+              const parsedAspects = aspectFlag[1]
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => SUPPORTED_ASPECTS.includes(s));
+              if (parsedAspects.length > 0) aspects = Array.from(new Set(parsedAspects));
+              rest = rest.replace(aspectFlag[0], "").trim();
+            }
+            if (!rest) {
+              return "请在 `/canvas batch` 后输入提示词，例如：`/canvas batch --aspects 1:1,3:4,16:9 一只戴墨镜的橘猫`";
+            }
+            const state = runtime.loadSessionState(sessionId);
+            const dispatched = aspects.map((asp) => ({
+              aspect: asp,
+              ...runtime.startGenerateJob({
+                sessionId,
+                mode: "t2i",
+                provider: state.settings?.provider || "auto",
+                localaiPreset: state.settings?.localaiPreset || "qwen21",
+                prompt: rest,
+                model: state.settings?.model || "nano3",
+                aspect: asp,
+                count: 1,
+                thinkingLevel: state.settings?.thinkingLevel || "",
+                projectId: state.settings?.projectId ?? DEFAULT_PROJECT_ID,
+              }),
+            }));
+            const results = await Promise.all(dispatched.map((d) => d.promise));
+            const createdNodeIds = [];
+            const lines = [`**批量套图完成（共 ${aspects.length} 个比例：${aspects.join(" / ")}）**`];
+            results.forEach((res, idx) => {
+              const asp = aspects[idx];
+              if (res.status === "completed" && res.outputs?.length) {
+                createdNodeIds.push(...(res.createdNodeIds || []));
+                lines.push(`- ✅ \`${asp}\`：\`${res.outputs[0].path}\``);
+              } else {
+                lines.push(`- ⚠️ \`${asp}\`：${res.error || res.status}`);
+              }
+            });
+            if (createdNodeIds.length > 0) {
+              await runtime.arrangeCanvasNodes(sessionId);
+              lines.push(`已自动将画布节点网格对齐排布。`);
+            }
+            return lines.join("\n");
           }
 
           const genMatch = raw.match(/^gen\s+([\s\S]+)$/i);
@@ -2307,7 +3103,7 @@ export function apply(ctx, config = {}) {
               .join("\n");
           }
 
-          return "未识别的 `/canvas` 子命令。可用：`/canvas`、`/canvas gen <提示词>`、`/canvas status`。";
+          return "未识别的 `/canvas` 子命令。可用：`/canvas`、`/canvas gen <提示词>`、`/canvas batch [--aspects 1:1,3:4,16:9] <提示词>`、`/canvas list`、`/canvas arrange`、`/canvas status`。";
         },
       });
       if (typeof ctx?.effect === "function") {
@@ -2318,6 +3114,86 @@ export function apply(ctx, config = {}) {
       }
     } catch {}
   }
+
+  // 安全注册轻量 AI 原生画布工具（若宿主不支持 tools 服务则安静跳过）
+  try {
+    const toolsSvc = safeCtxGet(ctx, "tools");
+    if (toolsSvc && typeof toolsSvc.register === "function") {
+      const toolDisposers = [];
+      const registerSafeTool = (def) => {
+        try {
+          const d = toolsSvc.register(def);
+          if (d) toolDisposers.push(d);
+        } catch {}
+      };
+
+      registerSafeTool({
+        name: "banana_canvas_inspect",
+        description: "查看当前会话 Banana 无限画布的结构化摘要（图片/视频节点、画板分组框、参考关系与运行中任务）",
+        parameters: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string", description: "会话 ID，默认 default" },
+          },
+        },
+        execute: async (args = {}) => runtime.buildCanvasSummary(args?.sessionId || "default"),
+      });
+
+      registerSafeTool({
+        name: "banana_canvas_generate",
+        description: "在 Banana 无限画布中生成图片并自动落盘贴入画布",
+        parameters: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string", description: "会话 ID，默认 default" },
+            prompt: { type: "string", description: "图像生成提示词" },
+            aspect: { type: "string", description: "画幅比例，如 1:1 / 3:4 / 16:9" },
+            model: { type: "string", description: "模型 ID，默认 nano3" },
+            count: { type: "number", description: "生成张数（1~4）" },
+          },
+          required: ["prompt"],
+        },
+        execute: async (args = {}) => {
+          const { promise } = runtime.startGenerateJob({
+            sessionId: args?.sessionId || "default",
+            mode: "t2i",
+            prompt: args?.prompt || "",
+            aspect: args?.aspect || "1:1",
+            model: args?.model || "nano3",
+            count: args?.count || 1,
+          });
+          return await promise;
+        },
+      });
+
+      registerSafeTool({
+        name: "banana_canvas_arrange",
+        description: "将当前会话 Banana 无限画布中的节点按整洁网格自动对齐排布并保存",
+        parameters: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string", description: "会话 ID，默认 default" },
+            nodeIds: { type: "array", items: { type: "string" }, description: "可选，仅排布指定节点 IDs" },
+          },
+        },
+        execute: async (args = {}) =>
+          await runtime.arrangeCanvasNodes(args?.sessionId || "default", {
+            nodeIds: Array.isArray(args?.nodeIds) ? args.nodeIds : [],
+          }),
+      });
+
+      if (typeof ctx?.effect === "function" && toolDisposers.length > 0) {
+        ctx.effect(() => () => {
+          for (const d of toolDisposers) {
+            try {
+              if (typeof d === "function") d();
+              else d?.dispose?.();
+            } catch {}
+          }
+        });
+      }
+    }
+  } catch {}
 }
 
 export default { name, inject, apply };

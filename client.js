@@ -29,6 +29,21 @@ window.__ModuleLoader__.load({
     ];
 
     const ASPECT_OPTIONS = ["1:1", "16:9", "9:16", "4:3", "3:4"];
+    const VIDEO_MODEL_OPTIONS = [
+      { id: "omni-1.2-flash", label: "Omni 1.2 Flash" },
+      { id: "veo-lite", label: "Veo 3.1 Lite" },
+      { id: "omni-flash", label: "Omni Flash" },
+    ];
+    const VIDEO_ASPECT_OPTIONS = ["16:9", "9:16"];
+    const VIDEO_DURATION_OPTIONS = [4, 5, 8, 10];
+    const CROP_RATIO_OPTIONS = [
+      { id: "free", label: "自由", ratio: 0 },
+      { id: "1:1", label: "1:1", ratio: 1 },
+      { id: "3:4", label: "3:4", ratio: 3 / 4 },
+      { id: "4:3", label: "4:3", ratio: 4 / 3 },
+      { id: "16:9", label: "16:9", ratio: 16 / 9 },
+      { id: "9:16", label: "9:16", ratio: 9 / 16 },
+    ];
     const THINKING_OPTIONS = [
       { id: "", label: "思考 · 默认" },
       { id: "low", label: "低" },
@@ -1381,6 +1396,222 @@ window.__ModuleLoader__.load({
   color: #6ee7b7 !important;
   font-weight: 600;
 }
+
+/* v2.0 图生视频极简 1 行浮条 */
+.dbc-video-bar {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 37;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: min(720px, calc(100% - 28px));
+  padding: 6px 8px 6px 12px;
+  border-radius: 999px;
+  background: var(--dbc-glass-bg-strong);
+  border: 1px solid rgba(236, 72, 153, 0.45);
+  box-shadow: var(--dbc-shadow);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.dbc-video-badge {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(236, 72, 153, 0.18);
+  color: #f472b6;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.dbc-video-select {
+  height: 26px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid var(--dbc-glass-border);
+  background: var(--dbc-select-bg);
+  color: var(--dbc-text);
+  font: inherit;
+  font-size: 11.5px;
+  outline: none;
+  cursor: pointer;
+}
+
+/* v2.0 视频节点卡片 */
+.dbc-node-frame--video {
+  display: flex;
+  flex-direction: column;
+  background: #09090b;
+}
+.dbc-video-dragbar {
+  flex: 0 0 28px;
+  height: 28px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: rgba(24, 24, 28, 0.92);
+  border-bottom: 1px solid var(--dbc-glass-border);
+  color: var(--dbc-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: grab;
+  user-select: none;
+}
+.dbc-video-dragbar:active {
+  cursor: grabbing;
+}
+.dbc-node-video {
+  display: block;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+  background: #000000;
+  object-fit: contain;
+}
+
+/* v2.0 画板分组框（Frame） */
+.dbc-frame {
+  position: absolute;
+  border-radius: 18px;
+  border: 1.5px dashed rgba(250, 204, 21, 0.42);
+  background: rgba(250, 204, 21, 0.045);
+  box-sizing: border-box;
+  pointer-events: none;
+}
+.dbc-frame-header {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  padding: 0 10px 0 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: 16px 16px 0 0;
+  background: rgba(24, 24, 28, 0.56);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: grab;
+  pointer-events: auto;
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+.dbc-frame-header:active {
+  cursor: grabbing;
+}
+.dbc-frame-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--dbc-text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dbc-frame-title-input {
+  width: 180px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--dbc-accent);
+  background: var(--dbc-glass-bg-strong);
+  color: var(--dbc-text);
+  font: inherit;
+  font-size: 12px;
+  outline: none;
+}
+.dbc-frame-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+.dbc-frame-actions button {
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--dbc-text);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.dbc-frame-actions button:hover {
+  background: var(--dbc-glass-hover);
+}
+
+/* v2.0 自由裁剪浮层 */
+.dbc-crop-modal {
+  width: min(880px, 92vw);
+  height: min(680px, 88vh);
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  background: var(--dbc-glass-bg-strong);
+  border: 1px solid var(--dbc-glass-border);
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.6);
+  overflow: hidden;
+}
+.dbc-crop-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--dbc-glass-border);
+}
+.dbc-crop-ratios {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.dbc-crop-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.36);
+  overflow: hidden;
+}
+.dbc-crop-wrap {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  user-select: none;
+}
+.dbc-crop-wrap img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(88vh - 110px);
+  pointer-events: none;
+  border-radius: 6px;
+}
+.dbc-crop-box {
+  position: absolute;
+  border: 2px solid var(--dbc-accent);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.56);
+  box-sizing: border-box;
+  cursor: move;
+}
+.dbc-crop-handle {
+  position: absolute;
+  right: -7px;
+  bottom: -7px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--dbc-accent);
+  border: 2px solid #18181b;
+  cursor: nwse-resize;
+}
 `;
 
     function ensureStyles() {
@@ -1612,6 +1843,65 @@ window.__ModuleLoader__.load({
         }
 
         ctx2d.drawImage(img, dx, dy, dw, dh);
+      }
+
+      return off.toDataURL("image/png");
+    }
+
+    async function composeContactSheetDataUrl(imageNodes) {
+      const list = (Array.isArray(imageNodes) ? imageNodes : [])
+        .filter((n) => n && n.kind !== "video" && (n.imagePath || n.url))
+        .slice(0, 9);
+      if (list.length < 2) throw new Error("生成接触表至少需要 2 张图片");
+
+      const imgs = await Promise.all(list.map((n) => loadHtmlImage(buildFileUrl(n.imagePath || n.url))));
+      const cols = list.length <= 2 ? 2 : list.length <= 4 ? 2 : 3;
+      const rows = Math.ceil(list.length / cols);
+      const cellW = 540;
+      const cellH = 540;
+      const pad = 28;
+      const gap = 18;
+      const canvasW = pad * 2 + cols * cellW + (cols - 1) * gap;
+      const canvasH = pad * 2 + rows * cellH + (rows - 1) * gap;
+
+      const off = document.createElement("canvas");
+      off.width = canvasW;
+      off.height = canvasH;
+      const ctx2d = off.getContext("2d");
+      ctx2d.fillStyle = "#111216";
+      ctx2d.fillRect(0, 0, canvasW, canvasH);
+
+      for (let i = 0; i < imgs.length; i++) {
+        const img = imgs[i];
+        const col = i % cols;
+        const row = Math.floor(i / cols);
+        const x = pad + col * (cellW + gap);
+        const y = pad + row * (cellH + gap);
+
+        ctx2d.fillStyle = "#1c1d24";
+        ctx2d.fillRect(x, y, cellW, cellH);
+
+        const iw = img.naturalWidth || 1;
+        const ih = img.naturalHeight || 1;
+        const scale = Math.min(cellW / iw, cellH / ih);
+        const dw = Math.round(iw * scale);
+        const dh = Math.round(ih * scale);
+        const dx = x + Math.round((cellW - dw) / 2);
+        const dy = y + Math.round((cellH - dh) / 2);
+        ctx2d.drawImage(img, dx, dy, dw, dh);
+
+        // 左上角高对比 01 / 02 编号角标
+        const label = String(i + 1).padStart(2, "0");
+        ctx2d.fillStyle = "rgba(18, 18, 22, 0.84)";
+        ctx2d.fillRect(x + 12, y + 12, 46, 30);
+        ctx2d.strokeStyle = "rgba(250, 204, 21, 0.75)";
+        ctx2d.lineWidth = 1.5;
+        ctx2d.strokeRect(x + 12, y + 12, 46, 30);
+        ctx2d.fillStyle = "#facc15";
+        ctx2d.font = "700 16px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx2d.textAlign = "center";
+        ctx2d.textBaseline = "middle";
+        ctx2d.fillText(label, x + 35, y + 27);
       }
 
       return off.toDataURL("image/png");
@@ -2314,6 +2604,198 @@ window.__ModuleLoader__.load({
         );
       }
 
+      function CropModal({ node, onClose, onConfirm }) {
+        const imgRef = useRef(null);
+        const dragRef = useRef(null);
+        const [ratioId, setRatioId] = useState("free");
+        const [imgBox, setImgBox] = useState({ w: 0, h: 0, natW: 0, natH: 0 });
+        const [crop, setCrop] = useState({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 }); // 归一化 0~1
+        const [busy, setBusy] = useState(false);
+
+        const activeRatioObj = CROP_RATIO_OPTIONS.find((r) => r.id === ratioId) || CROP_RATIO_OPTIONS[0];
+
+        const applyRatio = (nextRatioId) => {
+          setRatioId(nextRatioId);
+          const spec = CROP_RATIO_OPTIONS.find((r) => r.id === nextRatioId);
+          if (!spec || !spec.ratio || !imgBox.w || !imgBox.h) return;
+          const imgAspect = imgBox.w / imgBox.h;
+          const targetNormRatio = spec.ratio / imgAspect;
+          let nw = 0.8;
+          let nh = nw / targetNormRatio;
+          if (nh > 0.85) {
+            nh = 0.85;
+            nw = nh * targetNormRatio;
+          }
+          if (nw > 0.9) {
+            nw = 0.9;
+            nh = nw / targetNormRatio;
+          }
+          setCrop({
+            x: Math.max(0, (1 - nw) / 2),
+            y: Math.max(0, (1 - nh) / 2),
+            w: Math.min(1, nw),
+            h: Math.min(1, nh),
+          });
+        };
+
+        const handlePointerMove = (e) => {
+          const d = dragRef.current;
+          if (!d || !imgBox.w || !imgBox.h) return;
+          const dx = (e.clientX - d.startX) / imgBox.w;
+          const dy = (e.clientY - d.startY) / imgBox.h;
+          if (d.mode === "move") {
+            const nx = Math.max(0, Math.min(1 - d.orig.w, d.orig.x + dx));
+            const ny = Math.max(0, Math.min(1 - d.orig.h, d.orig.y + dy));
+            setCrop({ ...d.orig, x: nx, y: ny });
+          } else if (d.mode === "resize") {
+            let nw = Math.max(0.08, Math.min(1 - d.orig.x, d.orig.w + dx));
+            let nh = Math.max(0.08, Math.min(1 - d.orig.y, d.orig.h + dy));
+            if (activeRatioObj.ratio > 0) {
+              const targetNormRatio = activeRatioObj.ratio / (imgBox.w / imgBox.h);
+              nh = nw / targetNormRatio;
+              if (d.orig.y + nh > 1) {
+                nh = 1 - d.orig.y;
+                nw = nh * targetNormRatio;
+              }
+            }
+            setCrop({ x: d.orig.x, y: d.orig.y, w: nw, h: nh });
+          }
+        };
+
+        const handlePointerUp = () => {
+          dragRef.current = null;
+        };
+
+        const outW = imgBox.natW ? Math.max(1, Math.round(crop.w * imgBox.natW)) : 0;
+        const outH = imgBox.natH ? Math.max(1, Math.round(crop.h * imgBox.natH)) : 0;
+
+        const handleConfirmCrop = async () => {
+          const imgEl = imgRef.current;
+          if (!imgEl || !imgEl.naturalWidth || !imgEl.naturalHeight || busy) return;
+          setBusy(true);
+          try {
+            const sx = Math.round(crop.x * imgEl.naturalWidth);
+            const sy = Math.round(crop.y * imgEl.naturalHeight);
+            const sw = Math.max(16, Math.round(crop.w * imgEl.naturalWidth));
+            const sh = Math.max(16, Math.round(crop.h * imgEl.naturalHeight));
+            const off = document.createElement("canvas");
+            off.width = sw;
+            off.height = sh;
+            const ctx2d = off.getContext("2d");
+            ctx2d.drawImage(imgEl, sx, sy, sw, sh, 0, 0, sw, sh);
+            const dataUrl = off.toDataURL("image/png");
+            await onConfirm(dataUrl, { width: sw, height: sh });
+          } finally {
+            setBusy(false);
+          }
+        };
+
+        return h(
+          "div",
+          {
+            className: "dbc-modal-backdrop",
+            onPointerMove: handlePointerMove,
+            onPointerUp: handlePointerUp,
+            onClick: (e) => {
+              if (e.target === e.currentTarget) onClose();
+            },
+          },
+          h(
+            "div",
+            { className: "dbc-crop-modal", onClick: (e) => e.stopPropagation() },
+            h(
+              "div",
+              { className: "dbc-crop-bar" },
+              h(
+                "div",
+                { className: "dbc-crop-ratios" },
+                CROP_RATIO_OPTIONS.map((opt) =>
+                  h(
+                    "button",
+                    {
+                      key: opt.id,
+                      className: `dbc-pill-btn ${ratioId === opt.id ? "dbc-pill-btn--active" : ""}`,
+                      onClick: () => applyRatio(opt.id),
+                    },
+                    opt.label,
+                  ),
+                ),
+                outW && outH
+                  ? h(
+                      "span",
+                      { style: { marginLeft: "8px", fontSize: "11.5px", color: "var(--dbc-text-muted)" } },
+                      `${outW} × ${outH} px`,
+                    )
+                  : null,
+              ),
+              h(
+                "div",
+                { style: { display: "inline-flex", gap: "6px" } },
+                h("button", { className: "dbc-pill-btn", onClick: onClose }, "取消"),
+                h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn dbc-pill-btn--active",
+                    disabled: busy || !outW,
+                    onClick: () => void handleConfirmCrop(),
+                  },
+                  busy ? "裁剪中…" : "确认裁剪",
+                ),
+              ),
+            ),
+            h(
+              "div",
+              { className: "dbc-crop-stage" },
+              h(
+                "div",
+                { className: "dbc-crop-wrap" },
+                h("img", {
+                  ref: imgRef,
+                  src: buildFileUrl(node.imagePath || node.url),
+                  crossOrigin: "anonymous",
+                  alt: node.title || "待裁剪图片",
+                  onLoad: (e) => {
+                    const el = e.currentTarget;
+                    const rect = el.getBoundingClientRect();
+                    setImgBox({
+                      w: rect.width,
+                      h: rect.height,
+                      natW: el.naturalWidth || node.width || 0,
+                      natH: el.naturalHeight || node.height || 0,
+                    });
+                  },
+                }),
+                imgBox.w > 0
+                  ? h(
+                      "div",
+                      {
+                        className: "dbc-crop-box",
+                        style: {
+                          left: `${crop.x * 100}%`,
+                          top: `${crop.y * 100}%`,
+                          width: `${crop.w * 100}%`,
+                          height: `${crop.h * 100}%`,
+                        },
+                        onPointerDown: (e) => {
+                          e.stopPropagation();
+                          dragRef.current = { mode: "move", startX: e.clientX, startY: e.clientY, orig: crop };
+                        },
+                      },
+                      h("div", {
+                        className: "dbc-crop-handle",
+                        onPointerDown: (e) => {
+                          e.stopPropagation();
+                          dragRef.current = { mode: "resize", startX: e.clientX, startY: e.clientY, orig: crop };
+                        },
+                      }),
+                    )
+                  : null,
+              ),
+            ),
+          ),
+        );
+      }
+
       return function BananaCanvasPanel(props) {
         const propSessionId = props?.scope?.sessionId || props?.sessionId || "";
         const propImagePath = props?.initialImagePath || props?.tab?.path || props?.path || "";
@@ -2343,6 +2825,7 @@ window.__ModuleLoader__.load({
         const [viewport, setViewport] = useState({ x: 48, y: 48, zoom: 1 });
         const [nodes, setNodes] = useState([]);
         const [edges, setEdges] = useState([]);
+        const [frames, setFrames] = useState([]);
         const [settings, setSettings] = useState({
           provider: "auto",
           localaiPreset: "qwen21",
@@ -2374,19 +2857,33 @@ window.__ModuleLoader__.load({
         const [blendPrompt, setBlendPrompt] = useState("");
         const [blendBusy, setBlendBusy] = useState(false);
         const [showRawNodeIds, setShowRawNodeIds] = useState({});
+        const [videoBarOpen, setVideoBarOpen] = useState(false);
+        const [videoPrompt, setVideoPrompt] = useState("");
+        const [videoModel, setVideoModel] = useState("omni-1.2-flash");
+        const [videoAspect, setVideoAspect] = useState("16:9");
+        const [videoDuration, setVideoDuration] = useState(5);
+        const [videoBusy, setVideoBusy] = useState(false);
+        const [croppingNodeId, setCroppingNodeId] = useState("");
+        const [editingFrameId, setEditingFrameId] = useState("");
+        const [editingFrameTitle, setEditingFrameTitle] = useState("");
+        const [exportZipBusy, setExportZipBusy] = useState(false);
+        const [contactSheetBusy, setContactSheetBusy] = useState(false);
+        const [arrangeBusy, setArrangeBusy] = useState(false);
 
         const stageRef = useRef(null);
         const fileInputRef = useRef(null);
         const panStateRef = useRef(null);
         const dragNodeRef = useRef(null);
+        const dragFrameRef = useRef(null);
         const resizeNodeRef = useRef(null);
+        const videoElsRef = useRef(new Map());
         const pendingStitchMapRef = useRef(new Map());
         const saveTimerRef = useRef(null);
         const toastTimerRef = useRef(null);
         const spacePressedRef = useRef(false);
         const handledInitialKeyRef = useRef("");
-        const latestStateRef = useRef({ viewport, nodes, edges, settings });
-        latestStateRef.current = { viewport, nodes, edges, settings };
+        const latestStateRef = useRef({ viewport, nodes, edges, frames, settings });
+        latestStateRef.current = { viewport, nodes, edges, frames, settings };
 
         const models = health?.models?.length ? health.models : DEFAULT_MODELS;
         const currentModelSpec = useMemo(
@@ -2411,7 +2908,8 @@ window.__ModuleLoader__.load({
         }, [propSessionId, sessionId]);
 
         const scheduleSaveState = useCallback(
-          (nextViewport, nextNodes, nextEdges, nextSettings) => {
+          (nextViewport, nextNodes, nextEdges, nextSettings, nextFrames) => {
+            const framesToSave = Array.isArray(nextFrames) ? nextFrames : latestStateRef.current.frames;
             if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
             saveTimerRef.current = setTimeout(() => {
               fetch(apiUrl("/plugins/banana-canvas/state"), {
@@ -2422,6 +2920,7 @@ window.__ModuleLoader__.load({
                   viewport: nextViewport,
                   nodes: nextNodes,
                   edges: nextEdges,
+                  frames: framesToSave,
                   settings: nextSettings,
                 }),
               }).catch(() => {});
@@ -2466,6 +2965,7 @@ window.__ModuleLoader__.load({
               setViewport(data.state.viewport || { x: 48, y: 48, zoom: 1 });
               setNodes(Array.isArray(data.state.nodes) ? data.state.nodes : []);
               setEdges(Array.isArray(data.state.edges) ? data.state.edges : []);
+              setFrames(Array.isArray(data.state.frames) ? data.state.frames : []);
               if (data.state.settings) {
                 setSettings((prev) => ({ ...prev, ...data.state.settings }));
               }
@@ -2781,7 +3281,7 @@ window.__ModuleLoader__.load({
           if (e.button !== 0 && e.button !== 1) return;
           if (
             !spacePressedRef.current &&
-            e.target.closest(".dbc-node, .dbc-node-toolbar, .dbc-resize-handle, .dbc-composer-wrap, .dbc-corner, .dbc-blend-bar")
+            e.target.closest(".dbc-node, .dbc-node-toolbar, .dbc-resize-handle, .dbc-composer-wrap, .dbc-corner, .dbc-blend-bar, .dbc-video-bar, .dbc-frame-header")
           ) {
             return;
           }
@@ -2789,6 +3289,7 @@ window.__ModuleLoader__.load({
             setSelectedIds([]);
             setUpscaleMenuNodeId("");
             setBlendBarOpen(false);
+            setVideoBarOpen(false);
           }
           setPanning(true);
           panStateRef.current = {
@@ -2823,6 +3324,23 @@ window.__ModuleLoader__.load({
             );
             return;
           }
+          if (dragFrameRef.current) {
+            const df = dragFrameRef.current;
+            const dx = Math.round((e.clientX - df.startX) / viewport.zoom);
+            const dy = Math.round((e.clientY - df.startY) / viewport.zoom);
+            setFrames((prev) =>
+              prev.map((f) => (f.id === df.frameId ? { ...f, x: df.origX + dx, y: df.origY + dy } : f)),
+            );
+            if (df.childOrigins.size > 0) {
+              setNodes((prev) =>
+                prev.map((n) => {
+                  const orig = df.childOrigins.get(n.id);
+                  return orig ? { ...n, x: orig.x + dx, y: orig.y + dy } : n;
+                }),
+              );
+            }
+            return;
+          }
           if (dragNodeRef.current) {
             const d = dragNodeRef.current;
             const dx = (e.clientX - d.startX) / viewport.zoom;
@@ -2848,6 +3366,16 @@ window.__ModuleLoader__.load({
               latestStateRef.current.nodes,
               latestStateRef.current.edges,
               latestStateRef.current.settings,
+            );
+          }
+          if (dragFrameRef.current) {
+            dragFrameRef.current = null;
+            scheduleSaveState(
+              latestStateRef.current.viewport,
+              latestStateRef.current.nodes,
+              latestStateRef.current.edges,
+              latestStateRef.current.settings,
+              latestStateRef.current.frames,
             );
           }
           if (dragNodeRef.current) {
@@ -3195,13 +3723,353 @@ window.__ModuleLoader__.load({
         };
 
         const handleRevealNode = async (node) => {
+          const targetPath = node.kind === "video" ? node.videoPath : node.imagePath;
           const resp = await fetch(apiUrl("/plugins/banana-canvas/reveal"), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path: node.imagePath }),
+            body: JSON.stringify({ path: targetPath }),
           });
           const data = await resp.json();
           if (!data?.ok) showToast(data?.error || "无法在访达中打开");
+        };
+
+        const getNodesInsideFrame = (frame) => {
+          if (!frame) return [];
+          const fx1 = Number(frame.x) || 0;
+          const fy1 = Number(frame.y) || 0;
+          const fx2 = fx1 + (Number(frame.width) || 400);
+          const fy2 = fy1 + (Number(frame.height) || 320);
+          return (latestStateRef.current.nodes || []).filter((n) => {
+            const cx = (Number(n.x) || 0) + (Number(n.cardWidth) || 280) / 2;
+            const cy = (Number(n.y) || 0) + getCardHeight(n) / 2;
+            return cx >= fx1 && cx <= fx2 && cy >= fy1 && cy <= fy2;
+          });
+        };
+
+        const handleSubmitVideo = async () => {
+          const imgSelected = selectedIds
+            .map((id) => nodeById.get(id))
+            .filter((n) => n && n.kind !== "video" && n.imagePath);
+          if (imgSelected.length < 1 || imgSelected.length > 2) {
+            showToast("请选中 1 张图片（首帧）或 2 张图片（首帧 + 尾帧）");
+            return;
+          }
+          const prompt = videoPrompt.trim();
+          if (!prompt) {
+            showToast("请输入视频动作描述");
+            return;
+          }
+          setVideoBusy(true);
+          try {
+            const startNode = imgSelected[0];
+            const endNode = imgSelected[1] || null;
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/video"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                prompt,
+                startNodeId: startNode.id,
+                startImagePath: startNode.imagePath,
+                endNodeId: endNode ? endNode.id : "",
+                endImagePath: endNode ? endNode.imagePath : "",
+                model: videoModel,
+                aspect: videoAspect,
+                duration: videoDuration,
+                projectId: settings.projectId,
+              }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "视频生成启动失败");
+              return;
+            }
+            setActiveJobs((prev) => [data.job, ...prev]);
+            setVideoBarOpen(false);
+            setVideoPrompt("");
+            showToast("🎬 已提交图生视频任务…");
+          } catch {
+            showToast("图生视频请求失败");
+          } finally {
+            setVideoBusy(false);
+          }
+        };
+
+        const handleCaptureVideoFrame = async (videoNode) => {
+          const videoEl = videoElsRef.current.get(videoNode.id);
+          if (!videoEl || !videoEl.videoWidth || !videoEl.videoHeight) {
+            showToast("视频画面尚未就绪，请先点击播放或拖动进度条");
+            return;
+          }
+          try {
+            const off = document.createElement("canvas");
+            off.width = videoEl.videoWidth;
+            off.height = videoEl.videoHeight;
+            const ctx2d = off.getContext("2d");
+            ctx2d.drawImage(videoEl, 0, 0, off.width, off.height);
+            const dataUrl = off.toDataURL("image/png");
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/upload"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId, dataUrl, fileName: `frame-${Date.now()}.png` }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "定格抽帧保存失败");
+              return;
+            }
+            const ratio = data.width && data.height ? data.height / data.width : 9 / 16;
+            const cardWidth = 280;
+            const cardHeight = Math.max(140, Math.min(440, Math.round(cardWidth * ratio)));
+            const sec = Number.isFinite(videoEl.currentTime) ? `${videoEl.currentTime.toFixed(1)}s` : "";
+            const newNodeId = `node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const newNode = {
+              id: newNodeId,
+              kind: "image",
+              title: `定格帧 ${sec}`.trim(),
+              imagePath: data.path,
+              url: data.url,
+              width: data.width || off.width,
+              height: data.height || off.height,
+              x: Math.round((Number(videoNode.x) || 0) + (Number(videoNode.cardWidth) || 340) + 88),
+              y: Math.round(Number(videoNode.y) || 0),
+              cardWidth,
+              cardHeight,
+              parentId: videoNode.id,
+              parentNodeId: videoNode.id,
+              createdAt: Date.now(),
+            };
+            const newEdge = {
+              id: `edge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              from: videoNode.id,
+              to: newNodeId,
+              kind: "frame",
+              prompt: `视频定格抽帧 ${sec}`.trim(),
+              createdAt: Date.now(),
+            };
+            const nextNodes = [...latestStateRef.current.nodes, newNode];
+            const nextEdges = [...latestStateRef.current.edges, newEdge];
+            setNodes(nextNodes);
+            setEdges(nextEdges);
+            setSelectedIds([newNodeId]);
+            scheduleSaveState(viewport, nextNodes, nextEdges, settings, frames);
+            showToast("📸 已截取当前视频帧回画布");
+          } catch {
+            showToast("定格抽帧失败");
+          }
+        };
+
+        const handleConfirmCrop = async (dataUrl, dims) => {
+          const sourceNode = croppingNodeId ? nodeById.get(croppingNodeId) : null;
+          if (!sourceNode) return;
+          try {
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/upload"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId, dataUrl, fileName: `crop-${Date.now()}.png` }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "裁剪保存失败");
+              return;
+            }
+            const w = data.width || dims?.width || 512;
+            const hPx = data.height || dims?.height || 512;
+            const cardWidth = 280;
+            const cardHeight = Math.max(120, Math.min(440, Math.round(cardWidth * (hPx / w))));
+            const newNodeId = `node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const newNode = {
+              id: newNodeId,
+              kind: "image",
+              title: `${(sourceNode.title || "图像").slice(0, 18)} · 裁剪`,
+              imagePath: data.path,
+              url: data.url,
+              width: w,
+              height: hPx,
+              x: Math.round((Number(sourceNode.x) || 0) + (Number(sourceNode.cardWidth) || 280) + 88),
+              y: Math.round(Number(sourceNode.y) || 0),
+              cardWidth,
+              cardHeight,
+              parentId: sourceNode.id,
+              parentNodeId: sourceNode.id,
+              createdAt: Date.now(),
+            };
+            const newEdge = {
+              id: `edge-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              from: sourceNode.id,
+              to: newNodeId,
+              kind: "crop",
+              prompt: `自由裁剪 (${w}×${hPx})`,
+              createdAt: Date.now(),
+            };
+            const nextNodes = [...latestStateRef.current.nodes, newNode];
+            const nextEdges = [...latestStateRef.current.edges, newEdge];
+            setNodes(nextNodes);
+            setEdges(nextEdges);
+            setSelectedIds([newNodeId]);
+            setCroppingNodeId("");
+            scheduleSaveState(viewport, nextNodes, nextEdges, settings, frames);
+            showToast(`📐 已裁剪 ${w}×${hPx} 新子节点`);
+          } catch {
+            showToast("裁剪请求失败");
+          }
+        };
+
+        const handleCreateFrameFromSelected = () => {
+          const picked = selectedIds.map((id) => nodeById.get(id)).filter(Boolean);
+          if (picked.length < 2) {
+            showToast("请至少选中 2 个节点再建画板");
+            return;
+          }
+          let minX = Infinity;
+          let minY = Infinity;
+          let maxX = -Infinity;
+          let maxY = -Infinity;
+          for (const n of picked) {
+            minX = Math.min(minX, Number(n.x) || 0);
+            minY = Math.min(minY, Number(n.y) || 0);
+            maxX = Math.max(maxX, (Number(n.x) || 0) + (Number(n.cardWidth) || 280));
+            maxY = Math.max(maxY, (Number(n.y) || 0) + getCardHeight(n));
+          }
+          const pad = 32;
+          const headerH = 44;
+          const newFrame = {
+            id: `frame-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            title: `画板 ${frames.length + 1}`,
+            x: Math.round(minX - pad),
+            y: Math.round(minY - pad - headerH),
+            width: Math.round(maxX - minX + pad * 2),
+            height: Math.round(maxY - minY + pad * 2 + headerH),
+            color: "#facc15",
+          };
+          const nextFrames = [...frames, newFrame];
+          setFrames(nextFrames);
+          scheduleSaveState(viewport, nodes, edges, settings, nextFrames);
+          showToast(`🗂️ 已创建 ${newFrame.title}`);
+        };
+
+        const handleCommitRenameFrame = (frameId) => {
+          const clean = editingFrameTitle.trim();
+          if (clean) {
+            const nextFrames = frames.map((f) => (f.id === frameId ? { ...f, title: clean } : f));
+            setFrames(nextFrames);
+            scheduleSaveState(viewport, nodes, edges, settings, nextFrames);
+          }
+          setEditingFrameId("");
+          setEditingFrameTitle("");
+        };
+
+        const handleDeleteFrame = (frameId) => {
+          const nextFrames = frames.filter((f) => f.id !== frameId);
+          setFrames(nextFrames);
+          scheduleSaveState(viewport, nodes, edges, settings, nextFrames);
+          showToast("已移除画板框（保留内部素材）");
+        };
+
+        const handleCreateContactSheet = async (targetNodes, titlePrefix = "审稿接触表") => {
+          const imgNodes = (Array.isArray(targetNodes) ? targetNodes : []).filter(
+            (n) => n && n.kind !== "video" && (n.imagePath || n.url),
+          );
+          if (imgNodes.length < 2) {
+            showToast("请至少选中 2 张图片再生成接触表");
+            return;
+          }
+          if (contactSheetBusy) return;
+          setContactSheetBusy(true);
+          try {
+            const dataUrl = await composeContactSheetDataUrl(imgNodes.slice(0, 9));
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/upload"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId, dataUrl, fileName: `contact-sheet-${Date.now()}.png` }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "接触表保存失败");
+              return;
+            }
+            const maxRight = Math.max(
+              ...imgNodes.map((n) => (Number(n.x) || 0) + (Number(n.cardWidth) || 280)),
+            );
+            const minTop = Math.min(...imgNodes.map((n) => Number(n.y) || 0));
+            const cardWidth = 340;
+            const ratio = data.width && data.height ? data.height / data.width : 1;
+            const cardHeight = Math.max(180, Math.min(460, Math.round(cardWidth * ratio)));
+            const newNode = {
+              id: `node-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              kind: "image",
+              title: `${titlePrefix} (${Math.min(9, imgNodes.length)}图)`,
+              imagePath: data.path,
+              url: data.url,
+              width: data.width || 1160,
+              height: data.height || 1160,
+              x: Math.round(maxRight + 88),
+              y: Math.round(minTop),
+              cardWidth,
+              cardHeight,
+              createdAt: Date.now(),
+            };
+            const nextNodes = [...latestStateRef.current.nodes, newNode];
+            setNodes(nextNodes);
+            setSelectedIds([newNode.id]);
+            scheduleSaveState(viewport, nextNodes, edges, settings, frames);
+            showToast(`🖼️ 已生成 ${Math.min(9, imgNodes.length)} 格审稿接触表`);
+          } catch (err) {
+            showToast(`生成接触表失败：${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            setContactSheetBusy(false);
+          }
+        };
+
+        const handleExportZip = async (targetNodes, title = "banana-canvas-set") => {
+          const validIds = (Array.isArray(targetNodes) ? targetNodes : []).map((n) => n.id).filter(Boolean);
+          if (validIds.length === 0 || exportZipBusy) {
+            if (validIds.length === 0) showToast("没有可导出的素材");
+            return;
+          }
+          setExportZipBusy(true);
+          try {
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/export-zip"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId, nodeIds: validIds, title, reveal: true }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "导出 ZIP 失败");
+              return;
+            }
+            showToast(`📦 已打包 ${data.fileCount} 个素材至下载目录`);
+          } catch {
+            showToast("导出 ZIP 请求失败");
+          } finally {
+            setExportZipBusy(false);
+          }
+        };
+
+        const handleArrangeCanvas = async () => {
+          if (arrangeBusy || nodes.length === 0) return;
+          setArrangeBusy(true);
+          try {
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/arrange"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionId }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "自动整理失败");
+              return;
+            }
+            if (Array.isArray(data.nodes)) {
+              setNodes(data.nodes);
+            }
+            showToast(`⊞ 已整齐排布 ${data.arrangedCount || nodes.length} 个节点`);
+          } catch {
+            showToast("自动整理请求失败");
+          } finally {
+            setArrangeBusy(false);
+          }
         };
 
         const nodeById = useMemo(() => {
@@ -3216,6 +4084,11 @@ window.__ModuleLoader__.load({
         );
 
         const annotatingNode = annotatingNodeId ? nodeById.get(annotatingNodeId) : null;
+        const croppingNode = croppingNodeId ? nodeById.get(croppingNodeId) : null;
+        const selectedImageNodes = useMemo(
+          () => selectedNodes.filter((n) => n && n.kind !== "video" && n.imagePath),
+          [selectedNodes],
+        );
         const extraRefNodesForAnnot = useMemo(
           () => selectedNodes.filter((n) => n.id !== annotatingNodeId),
           [annotatingNodeId, selectedNodes],
@@ -3270,6 +4143,56 @@ window.__ModuleLoader__.load({
                   blendBusy ? "✨ 准备中…" : "✨ 光影融合",
                 )
               : null,
+            selectedImageNodes.length === 2
+              ? h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn",
+                    disabled: videoBusy,
+                    onClick: () => {
+                      setBlendBarOpen(false);
+                      setVideoBarOpen((v) => !v);
+                    },
+                    title: "以选中的两张图片作为首帧与尾帧一键生成视频",
+                  },
+                  "🎬 首尾帧视频",
+                )
+              : null,
+            selectedIds.length >= 2
+              ? h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn",
+                    onClick: handleCreateFrameFromSelected,
+                    title: "将选中的节点打组为可拖动、可命名的画板分组框",
+                  },
+                  "🗂️ 建画板",
+                )
+              : null,
+            selectedImageNodes.length >= 2
+              ? h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn",
+                    disabled: contactSheetBusy,
+                    onClick: () => void handleCreateContactSheet(selectedImageNodes),
+                    title: "将选中的 2~9 张图拼成带 01/02 编号的高清审稿接触表",
+                  },
+                  contactSheetBusy ? "拼图中…" : "🖼️ 接触表",
+                )
+              : null,
+            selectedIds.length >= 2
+              ? h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn",
+                    disabled: exportZipBusy,
+                    onClick: () => void handleExportZip(selectedNodes, "banana-canvas-selected"),
+                    title: "一键将选中素材打包为 ZIP 并于访达中显示",
+                  },
+                  exportZipBusy ? "打包中…" : "📦 导出 ZIP",
+                )
+              : null,
             selectedIds.length === 2
               ? h(
                   "button",
@@ -3285,12 +4208,84 @@ window.__ModuleLoader__.load({
                     onClick: () => {
                       setSelectedIds([]);
                       setBlendBarOpen(false);
+                      setVideoBarOpen(false);
                     },
                   },
                   "清空选中",
                 )
               : null,
           ),
+
+          videoBarOpen && (selectedImageNodes.length === 1 || selectedImageNodes.length === 2)
+            ? h(
+                "div",
+                { className: "dbc-video-bar", onPointerDown: (e) => e.stopPropagation() },
+                h(
+                  "span",
+                  { className: "dbc-video-badge" },
+                  selectedImageNodes.length === 2 ? "🎬 首帧 → 尾帧" : "🎬 首帧转视频",
+                ),
+                h("input", {
+                  className: "dbc-blend-input",
+                  autoFocus: true,
+                  placeholder: "输入镜头运动与动作描述（如：镜头缓慢推进，微风轻拂发丝）…",
+                  value: videoPrompt,
+                  onChange: (e) => setVideoPrompt(e.target.value),
+                  onKeyDown: (e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSubmitVideo();
+                    } else if (e.key === "Escape") {
+                      setVideoBarOpen(false);
+                    }
+                  },
+                }),
+                h(
+                  "select",
+                  {
+                    className: "dbc-video-select",
+                    value: videoModel,
+                    onChange: (e) => setVideoModel(e.target.value),
+                    title: "视频生成模型",
+                  },
+                  VIDEO_MODEL_OPTIONS.map((m) => h("option", { key: m.id, value: m.id }, m.label)),
+                ),
+                h(
+                  "select",
+                  {
+                    className: "dbc-video-select",
+                    value: videoAspect,
+                    onChange: (e) => setVideoAspect(e.target.value),
+                    title: "视频画幅",
+                  },
+                  VIDEO_ASPECT_OPTIONS.map((a) => h("option", { key: a, value: a }, a)),
+                ),
+                h(
+                  "select",
+                  {
+                    className: "dbc-video-select",
+                    value: String(videoDuration),
+                    onChange: (e) => setVideoDuration(Number(e.target.value) || 5),
+                    title: "视频时长",
+                  },
+                  VIDEO_DURATION_OPTIONS.map((sec) => h("option", { key: sec, value: String(sec) }, `${sec}s`)),
+                ),
+                h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn dbc-pill-btn--active",
+                    disabled: videoBusy,
+                    onClick: () => void handleSubmitVideo(),
+                  },
+                  videoBusy ? "提交中…" : "生成",
+                ),
+                h(
+                  "button",
+                  { className: "dbc-pill-btn", onClick: () => setVideoBarOpen(false) },
+                  "✕",
+                ),
+              )
+            : null,
 
           blendBarOpen && selectedIds.length >= 2
             ? h(
@@ -3340,6 +4335,16 @@ window.__ModuleLoader__.load({
                 title: "配置 OpenAI 兼容接口（GPT Image / 豆包 / FLUX 等）与 BrowserOS 地址",
               },
               openaiReady ? "⚙ 通道" : "⚙ 配接口",
+            ),
+            h(
+              "button",
+              {
+                className: "dbc-pill-btn",
+                disabled: arrangeBusy || nodes.length === 0,
+                onClick: () => void handleArrangeCanvas(),
+                title: "一键将画布所有散落节点按整洁网格自动对齐",
+              },
+              arrangeBusy ? "整理中…" : "⊞ 整理",
             ),
             h("button", { className: "dbc-pill-btn", onClick: handleFitView }, "适应画面"),
             h(
@@ -3405,6 +4410,103 @@ window.__ModuleLoader__.load({
                 className: "dbc-world",
                 style: { transform: `translate(${viewport.x}px, ${viewport.y}px) scale(${viewport.zoom})` },
               },
+              // 画板分组框层（Frame，位于节点下方）
+              frames.map((frame) =>
+                h(
+                  "div",
+                  {
+                    key: frame.id,
+                    className: "dbc-frame",
+                    style: {
+                      left: `${frame.x}px`,
+                      top: `${frame.y}px`,
+                      width: `${frame.width}px`,
+                      height: `${frame.height}px`,
+                    },
+                  },
+                  h(
+                    "div",
+                    {
+                      className: "dbc-frame-header",
+                      onPointerDown: (e) => {
+                        if (e.button !== 0 || e.target.closest("button, input")) return;
+                        e.stopPropagation();
+                        const inside = getNodesInsideFrame(frame);
+                        const childOrigins = new Map();
+                        for (const n of inside) {
+                          childOrigins.set(n.id, { x: Number(n.x) || 0, y: Number(n.y) || 0 });
+                        }
+                        dragFrameRef.current = {
+                          frameId: frame.id,
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          origX: Number(frame.x) || 0,
+                          origY: Number(frame.y) || 0,
+                          childOrigins,
+                        };
+                        stageRef.current?.setPointerCapture?.(e.pointerId);
+                      },
+                    },
+                    editingFrameId === frame.id
+                      ? h("input", {
+                          className: "dbc-frame-title-input",
+                          autoFocus: true,
+                          value: editingFrameTitle,
+                          onChange: (e) => setEditingFrameTitle(e.target.value),
+                          onBlur: () => handleCommitRenameFrame(frame.id),
+                          onKeyDown: (e) => {
+                            if (e.key === "Enter") handleCommitRenameFrame(frame.id);
+                            else if (e.key === "Escape") {
+                              setEditingFrameId("");
+                              setEditingFrameTitle("");
+                            }
+                          },
+                        })
+                      : h(
+                          "span",
+                          {
+                            className: "dbc-frame-title",
+                            title: "双击重命名画板，拖动标题栏可带动框内所有素材一起移动",
+                            onDoubleClick: (e) => {
+                              e.stopPropagation();
+                              setEditingFrameId(frame.id);
+                              setEditingFrameTitle(frame.title || "画板");
+                            },
+                          },
+                          `🗂️ ${frame.title || "画板"}`,
+                        ),
+                    h(
+                      "div",
+                      { className: "dbc-frame-actions", onPointerDown: (e) => e.stopPropagation() },
+                      h(
+                        "button",
+                        {
+                          title: "将本画板内图片拼成高清审稿接触表",
+                          onClick: () => void handleCreateContactSheet(getNodesInsideFrame(frame), frame.title || "画板接触表"),
+                        },
+                        "🖼️",
+                      ),
+                      h(
+                        "button",
+                        {
+                          title: "打包导出本画板内全部素材 ZIP",
+                          onClick: () => void handleExportZip(getNodesInsideFrame(frame), frame.title || "banana-frame"),
+                        },
+                        "📦",
+                      ),
+                      h(
+                        "button",
+                        {
+                          title: "删除画板框（保留内部素材）",
+                          onClick: () => handleDeleteFrame(frame.id),
+                        },
+                        "✕",
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+
               // SVG 血缘连线层
               h(
                 "svg",
@@ -3423,22 +4525,32 @@ window.__ModuleLoader__.load({
                     const isUpscale = ed.kind === "upscale";
                     const isCutout = ed.kind === "cutout";
                     const isBlend = ed.kind === "blend";
-                    const strokeColor = isCutout
-                      ? "#06b6d4"
-                      : isBlend
-                        ? "#a855f7"
-                        : isUpscale
-                          ? "#10b981"
-                          : isRef
-                            ? "#60a5fa"
-                            : "#facc15";
+                    const isVideo = ed.kind === "video";
+                    const isVideoEnd = isVideo && ed.role === "end";
+                    const isFrame = ed.kind === "frame";
+                    const isCrop = ed.kind === "crop";
+                    const strokeColor = isVideo
+                      ? "#ec4899"
+                      : isFrame
+                        ? "#38bdf8"
+                        : isCrop
+                          ? "#fb923c"
+                          : isCutout
+                            ? "#06b6d4"
+                            : isBlend
+                              ? "#a855f7"
+                              : isUpscale
+                                ? "#10b981"
+                                : isRef
+                                  ? "#60a5fa"
+                                  : "#facc15";
                     return h("path", {
                       key: ed.id,
                       d,
                       className: "dbc-edge-path",
                       stroke: strokeColor,
-                      strokeDasharray: isRef ? "6 5" : undefined,
-                      opacity: 0.68,
+                      strokeDasharray: isRef || isVideoEnd ? "6 5" : undefined,
+                      opacity: 0.72,
                       onMouseEnter: (e) => setHoveredEdge({ edge: ed, x: e.clientX, y: e.clientY }),
                       onMouseLeave: () => setHoveredEdge(null),
                     });
@@ -3451,8 +4563,9 @@ window.__ModuleLoader__.load({
                 const selIdx = selectedIds.indexOf(node.id);
                 const isSelected = selIdx >= 0;
                 const showSingleToolbar = isSelected && selectedIds.length === 1;
-                const cardW = Number(node.cardWidth) || 280;
-                const cardH = getCardHeight(node);
+                const isVideoNode = node.kind === "video";
+                const cardW = Number(node.cardWidth) || (isVideoNode ? 340 : 280);
+                const cardH = isVideoNode ? Number(node.cardHeight) || 230 : getCardHeight(node);
                 const showUpscaleMenu = upscaleMenuNodeId === node.id;
                 const isAlpha = Boolean(node.isCutout || node.hasAlpha);
                 const isCutoutBusy = cutoutBusyId === node.id;
@@ -3472,7 +4585,7 @@ window.__ModuleLoader__.load({
                     },
                     onPointerDown: (e) => {
                       if (e.button !== 0 || spacePressedRef.current) return;
-                      if (e.target.closest(".dbc-node-toolbar, .dbc-resize-handle, .dbc-node-corner-tag--lock")) return;
+                      if (e.target.closest(".dbc-node-toolbar, .dbc-resize-handle, .dbc-node-corner-tag--lock, video")) return;
                       handleSelectNode(node.id, e);
                       dragNodeRef.current = {
                         nodeId: node.id,
@@ -3485,100 +4598,158 @@ window.__ModuleLoader__.load({
                     },
                     onDoubleClick: (e) => {
                       e.stopPropagation();
-                      setLightboxNode(node);
+                      if (!isVideoNode) setLightboxNode(node);
                     },
                   },
                   showSingleToolbar
+                    ? isVideoNode
+                      ? h(
+                          "div",
+                          { className: "dbc-node-toolbar", onPointerDown: (e) => e.stopPropagation() },
+                          h(
+                            "button",
+                            {
+                              onClick: () => void handleCaptureVideoFrame(node),
+                              title: "将当前视频暂停/播放画面实时截取为高清 PNG 贴回画布",
+                            },
+                            "📸 定格抽帧",
+                          ),
+                          h("button", { onClick: () => void handleRevealNode(node) }, "📂 访达"),
+                          h(
+                            "button",
+                            { className: "dbc-tb-danger", onClick: () => handleDeleteNode(node.id), title: "删除" },
+                            "🗑️",
+                          ),
+                        )
+                      : h(
+                          "div",
+                          { className: "dbc-node-toolbar", onPointerDown: (e) => e.stopPropagation() },
+                          h("button", { onClick: () => setAnnotatingNodeId(node.id) }, "✏️ 改图"),
+                          h("button", { onClick: () => setCroppingNodeId(node.id), title: "画布内自由比例无损裁剪" }, "📐 裁剪"),
+                          h(
+                            "button",
+                            {
+                              disabled: Boolean(cutoutBusyId),
+                              onClick: () => void handleCutoutNode(node),
+                              title: "离线 BiRefNet 秒抠透明底 PNG（前景文字与像素零重绘）",
+                            },
+                            isCutoutBusy ? "⏳ 抠图中…" : "✂️ 抠图",
+                          ),
+                          h(
+                            "button",
+                            {
+                              onClick: () => {
+                                setBlendBarOpen(false);
+                                setVideoBarOpen((v) => !v);
+                              },
+                              title: "以当前图片为首帧一键生成 AI 视频",
+                            },
+                            "🎬 转视频",
+                          ),
+                          h("button", { onClick: () => handleOpenCompare(node) }, "⇄ 对比"),
+                          showUpscaleMenu
+                            ? [
+                                h("button", { key: "2k", onClick: () => void handleUpscale(node, "2k") }, "2K"),
+                                h("button", { key: "4k", onClick: () => void handleUpscale(node, "4k") }, "4K"),
+                              ]
+                            : h(
+                                "button",
+                                {
+                                  onClick: () => {
+                                    if (!node.mediaName) {
+                                      showToast("仅 Flow 生成图片支持超清放大");
+                                      return;
+                                    }
+                                    setUpscaleMenuNodeId(node.id);
+                                  },
+                                },
+                                "✨ 超分",
+                              ),
+                          h("button", { onClick: () => handleSendToChat(node) }, "💬 对话"),
+                          h("button", { onClick: () => void handleRevealNode(node) }, "📂 访达"),
+                          h(
+                            "button",
+                            { className: "dbc-tb-danger", onClick: () => handleDeleteNode(node.id), title: "删除" },
+                            "🗑️",
+                          ),
+                        )
+                    : null,
+                  isVideoNode
                     ? h(
                         "div",
-                        { className: "dbc-node-toolbar", onPointerDown: (e) => e.stopPropagation() },
-                        h("button", { onClick: () => setAnnotatingNodeId(node.id) }, "✏️ 改图"),
+                        { className: "dbc-node-frame dbc-node-frame--video" },
                         h(
-                          "button",
-                          {
-                            disabled: Boolean(cutoutBusyId),
-                            onClick: () => void handleCutoutNode(node),
-                            title: "离线 BiRefNet 秒抠透明底 PNG（前景文字与像素零重绘）",
-                          },
-                          isCutoutBusy ? "⏳ 抠图中…" : "✂️ 抠图",
+                          "div",
+                          { className: "dbc-video-dragbar", title: "按住顶条拖拽视频卡片" },
+                          h("span", null, `🎬 ${node.title || "AI 视频"}`),
+                          h("span", null, node.duration ? `${node.duration}s` : "VIDEO"),
                         ),
-                        h("button", { onClick: () => handleOpenCompare(node) }, "⇄ 对比"),
-                        showUpscaleMenu
-                          ? [
-                              h("button", { key: "2k", onClick: () => void handleUpscale(node, "2k") }, "2K"),
-                              h("button", { key: "4k", onClick: () => void handleUpscale(node, "4k") }, "4K"),
-                            ]
-                          : h(
+                        h("video", {
+                          ref: (el) => {
+                            if (el) videoElsRef.current.set(node.id, el);
+                            else videoElsRef.current.delete(node.id);
+                          },
+                          className: "dbc-node-video",
+                          src: buildFileUrl(node.videoPath || node.url),
+                          controls: true,
+                          playsInline: true,
+                          preload: "metadata",
+                          crossOrigin: "anonymous",
+                          onPointerDown: (e) => {
+                            e.stopPropagation();
+                            handleSelectNode(node.id, e);
+                          },
+                        }),
+                      )
+                    : h(
+                        "div",
+                        { className: `dbc-node-frame ${isAlpha ? "dbc-node-frame--alpha" : ""}` },
+                        selectedIds.length > 1 && isSelected
+                          ? h("span", { className: "dbc-node-corner-tag dbc-node-corner-tag--ref" }, `参考 ${selIdx + 1}`)
+                          : null,
+                        node.scale
+                          ? h(
+                              "span",
+                              { className: "dbc-node-corner-tag dbc-node-corner-tag--scale" },
+                              String(node.scale).toUpperCase(),
+                            )
+                          : null,
+                        node.pixelLocked
+                          ? h(
                               "button",
                               {
-                                onClick: () => {
-                                  if (!node.mediaName) {
-                                    showToast("仅 Flow 生成图片支持超清放大");
-                                    return;
-                                  }
-                                  setUpscaleMenuNodeId(node.id);
+                                type: "button",
+                                className: `dbc-node-corner-tag dbc-node-corner-tag--lock ${showingRaw ? "dbc-node-corner-tag--lock-raw" : ""}`,
+                                title: node.rawGeneratedPath
+                                  ? "点击在「🔒 像素保护版」与「原始生成版」间一键切换对比"
+                                  : "未标注区域已柔边锁死原图像素",
+                                onPointerDown: (e) => e.stopPropagation(),
+                                onClick: (e) => {
+                                  e.stopPropagation();
+                                  if (!node.rawGeneratedPath) return;
+                                  setShowRawNodeIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
                                 },
                               },
-                              "✨ 超分",
-                            ),
-                        h("button", { onClick: () => handleSendToChat(node) }, "💬 对话"),
-                        h("button", { onClick: () => void handleRevealNode(node) }, "📂 访达"),
-                        h(
-                          "button",
-                          { className: "dbc-tb-danger", onClick: () => handleDeleteNode(node.id), title: "删除" },
-                          "🗑️",
-                        ),
-                      )
-                    : null,
-                  h(
-                    "div",
-                    { className: `dbc-node-frame ${isAlpha ? "dbc-node-frame--alpha" : ""}` },
-                    selectedIds.length > 1 && isSelected
-                      ? h("span", { className: "dbc-node-corner-tag dbc-node-corner-tag--ref" }, `参考 ${selIdx + 1}`)
-                      : null,
-                    node.scale
-                      ? h(
-                          "span",
-                          { className: "dbc-node-corner-tag dbc-node-corner-tag--scale" },
-                          String(node.scale).toUpperCase(),
-                        )
-                      : null,
-                    node.pixelLocked
-                      ? h(
-                          "button",
-                          {
-                            type: "button",
-                            className: `dbc-node-corner-tag dbc-node-corner-tag--lock ${showingRaw ? "dbc-node-corner-tag--lock-raw" : ""}`,
-                            title: node.rawGeneratedPath
-                              ? "点击在「🔒 像素保护版」与「原始生成版」间一键切换对比"
-                              : "未标注区域已柔边锁死原图像素",
-                            onPointerDown: (e) => e.stopPropagation(),
-                            onClick: (e) => {
-                              e.stopPropagation();
-                              if (!node.rawGeneratedPath) return;
-                              setShowRawNodeIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
-                            },
-                          },
-                          showingRaw ? "👁️ 原始生成" : "🔒 像素保护",
-                        )
-                      : null,
-                    node.fallbackFrom
-                      ? h(
-                          "span",
-                          {
-                            className: `dbc-node-corner-tag dbc-node-corner-tag--fallback ${node.pixelLocked ? "dbc-node-corner-tag--fallback-right" : ""}`,
-                            title: node.fallbackReason || "已自动接力至 Gemini 网页端",
-                          },
-                          "⚡ 网页接力",
-                        )
-                      : null,
-                    h("img", {
-                      className: "dbc-node-img",
-                      src: buildFileUrl(displayImgPath),
-                      alt: node.title || "画布图像",
-                      draggable: false,
-                    }),
-                  ),
+                              showingRaw ? "👁️ 原始生成" : "🔒 像素保护",
+                            )
+                          : null,
+                        node.fallbackFrom
+                          ? h(
+                              "span",
+                              {
+                                className: `dbc-node-corner-tag dbc-node-corner-tag--fallback ${node.pixelLocked ? "dbc-node-corner-tag--fallback-right" : ""}`,
+                                title: node.fallbackReason || "已自动接力至 Gemini 网页端",
+                              },
+                              "⚡ 网页接力",
+                            )
+                          : null,
+                        h("img", {
+                          className: "dbc-node-img",
+                          src: buildFileUrl(displayImgPath),
+                          alt: node.title || "画布图像",
+                          draggable: false,
+                        }),
+                      ),
                   showSingleToolbar
                     ? h("div", {
                         className: "dbc-resize-handle",
@@ -3617,7 +4788,11 @@ window.__ModuleLoader__.load({
                     style: { left: `${px}px`, top: `${py}px`, width: "280px", height: "280px" },
                   },
                   h("div", { className: "dbc-spinner" }),
-                  h("div", { style: { fontWeight: 600, fontSize: "13px" } }, job.type === "upscale" ? "超分中…" : "生成中…"),
+                  h(
+                    "div",
+                    { style: { fontWeight: 600, fontSize: "13px" } },
+                    job.type === "video" ? "生成视频中…" : job.type === "upscale" ? "超分中…" : "生成中…",
+                  ),
                   h(
                     "div",
                     { style: { fontSize: "11.5px", color: "var(--dbc-text-muted)", fontFamily: "ui-monospace, monospace" } },
@@ -3853,6 +5028,14 @@ window.__ModuleLoader__.load({
                 extraRefNodes: extraRefNodesForAnnot,
                 onClose: () => setAnnotatingNodeId(""),
                 onSubmit: handleAnnotatedSubmit,
+              })
+            : null,
+
+          croppingNode
+            ? h(CropModal, {
+                node: croppingNode,
+                onClose: () => setCroppingNodeId(""),
+                onConfirm: handleConfirmCrop,
               })
             : null,
 

@@ -10,6 +10,7 @@ import {
   buildAnnotatedEditPrompt,
   buildCompositeBlendPrompt,
   buildGflowArgs,
+  buildGflowVideoArgs,
   createBananaCanvasRuntime,
   detectImageDimensions,
   isPathAllowedForRead,
@@ -1703,6 +1704,400 @@ test("POST /plugins/banana-canvas/stitch-save 落盘羽化回贴图、保留 raw
     assert.equal(nodeInState.pixelLocked, true);
     assert.equal(nodeInState.rawGeneratedPath, rawAsset.path);
     assert.equal(nodeInState.imagePath, body.node.imagePath);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("buildGflowVideoArgs 正确构造单首帧、首尾帧、模型与时长限制", () => {
+  const single = buildGflowVideoArgs({
+    prompt: "镜头缓慢推进，海风吹拂",
+    startImagePath: "/tmp/start.png",
+    model: "omni-1.2-flash",
+    aspect: "16:9",
+    duration: 14,
+    projectId: "proj-v1",
+  });
+  assert.deepEqual(single, [
+    "video",
+    "i2v",
+    "--initial-frame",
+    "/tmp/start.png",
+    "镜头缓慢推进，海风吹拂",
+    "--model",
+    "omni-1.2-flash",
+    "--aspect",
+    "16:9",
+    "--duration",
+    "14",
+    "--project",
+    "proj-v1",
+    "--json",
+  ]);
+
+  // 带尾帧时 omni-1.2-flash 最多限制为 10 秒
+  const withEnd = buildGflowVideoArgs({
+    prompt: "丝滑过渡到夜景",
+    startImagePath: "/tmp/a.png",
+    endImagePath: "/tmp/b.png",
+    model: "omni-1.2-flash",
+    aspect: "9:16",
+    duration: 15,
+  });
+  assert.deepEqual(withEnd, [
+    "video",
+    "i2v",
+    "--initial-frame",
+    "/tmp/a.png",
+    "--end-frame",
+    "/tmp/b.png",
+    "丝滑过渡到夜景",
+    "--model",
+    "omni-1.2-flash",
+    "--aspect",
+    "9:16",
+    "--duration",
+    "10",
+    "--json",
+  ]);
+
+  // veo-lite 仅允许 4/6/8 秒
+  const veo = buildGflowVideoArgs({
+    prompt: "人物微笑挥手",
+    startImagePath: "/tmp/a.png",
+    model: "veo-lite",
+    aspect: "16:9",
+    duration: 7,
+  });
+  assert.ok(veo.includes("veo-lite"));
+  const durIdx = veo.indexOf("--duration");
+  assert.ok(["4", "6", "8"].includes(veo[durIdx + 1]));
+
+  // omni-flash 仅允许 4/6/8/10 秒
+  const omniFlash = buildGflowVideoArgs({
+    prompt: "镜头环绕旋转",
+    startImagePath: "/tmp/a.png",
+    model: "omni-flash",
+    duration: 12,
+  });
+  assert.equal(omniFlash[omniFlash.indexOf("--duration") + 1], "10");
+
+  assert.throws(() => buildGflowVideoArgs({ prompt: "无首帧", startImagePath: "" }), /startImagePath/);
+  assert.throws(() => buildGflowVideoArgs({ prompt: "", startImagePath: "/tmp/a.png" }), /动作描述/);
+});
+
+test("POST /plugins/banana-canvas/video 创建视频节点双血缘连线，且 /file 支持 Range 206 分片读取", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-video-"));
+  try {
+    const capturedVideoArgs = [];
+    const fakeMp4Content = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-FAKE-MP4-DATA");
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      execGflowVideo: async ({ args }) => {
+        capturedVideoArgs.push(args);
+        const outMp4 = join(tmp, "sessions", "sess-vid", "assets", "demo-out.mp4");
+        mkdirSync(join(tmp, "sessions", "sess-vid", "assets"), { recursive: true });
+        writeFileSync(outMp4, fakeMp4Content);
+        return {
+          ok: true,
+          video: { local_path: outMp4, duration: 5 },
+          project_id: "proj-v",
+        };
+      },
+    });
+
+    const startImg = rt.saveDataUrlToAssets("sess-vid", TINY_PNG_DATA_URL, "start");
+    const endImg = rt.saveDataUrlToAssets("sess-vid", TINY_PNG_DATA_URL, "end");
+    await rt.enqueueSessionWrite("sess-vid", (st) => {
+      st.nodes.push(
+        { id: "n-start", kind: "image", title: "首帧", imagePath: startImg.path, url: startImg.url, x: 100, y: 100, cardWidth: 280, cardHeight: 280 },
+        { id: "n-end", kind: "image", title: "尾帧", imagePath: endImg.path, url: endImg.url, x: 100, y: 420, cardWidth: 280, cardHeight: 280 },
+      );
+      return st;
+    });
+
+    const videoRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/video");
+    const jobRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/job");
+    const fileRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/file");
+    assert.ok(videoRoute);
+
+    const { res, done } = makeMockRes();
+    videoRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/video", {
+        sessionId: "sess-vid",
+        prompt: "镜头缓缓拉远",
+        startNodeId: "n-start",
+        endNodeId: "n-end",
+        model: "omni-1.2-flash",
+        aspect: "16:9",
+        duration: 5,
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 202);
+    const jobId = out.json().job.id;
+
+    // 等待异步任务完成
+    let jobState = null;
+    for (let i = 0; i < 30; i++) {
+      const { res: jr, done: jd } = makeMockRes();
+      jobRoute.handler(makeMockReq("GET", `/plugins/banana-canvas/job?id=${encodeURIComponent(jobId)}`), jr);
+      jobState = (await jd).json().job;
+      if (jobState.status === "completed" || jobState.status === "failed") break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(jobState.status, "completed");
+    assert.equal(capturedVideoArgs.length, 1);
+    assert.ok(capturedVideoArgs[0].includes("--end-frame"));
+
+    const saved = rt.loadSessionState("sess-vid");
+    const vidNode = saved.nodes.find((n) => n.kind === "video");
+    assert.ok(vidNode, "应自动写入 video 节点");
+    assert.equal(vidNode.parentId, "n-start");
+    assert.equal(vidNode.endParentId, "n-end");
+    assert.equal(vidNode.duration, 5);
+    assert.equal(saved.edges.filter((e) => e.kind === "video").length, 2);
+    assert.ok(saved.edges.some((e) => e.from === "n-start" && e.role === "start"));
+    assert.ok(saved.edges.some((e) => e.from === "n-end" && e.role === "end"));
+
+    // 验证 /file 支持 Range 206 分片响应
+    const { res: fr, done: fd } = makeMockRes();
+    fileRoute.handler(
+      makeMockReq(
+        "GET",
+        `/plugins/banana-canvas/file?path=${encodeURIComponent(vidNode.videoPath)}`,
+        null,
+        { range: "bytes=0-9" },
+      ),
+      fr,
+    );
+    const fOut = await fd;
+    assert.equal(fOut.status, 206);
+    assert.equal(fOut.headers["Content-Type"], "video/mp4");
+    assert.equal(fOut.headers["Accept-Ranges"], "bytes");
+    assert.equal(fOut.headers["Content-Range"], `bytes 0-9/${fakeMp4Content.length}`);
+    assert.equal(fOut.headers["Content-Length"], "10");
+    assert.equal(fOut.body.toString("utf8"), "0123456789");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("GET /summary、POST /arrange、/canvas list|arrange|batch 与原生工具注册完整贯通", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-ai-"));
+  try {
+    const registeredTools = [];
+    const registeredCommands = [];
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      execGflow: async ({ job, outputDir }) => {
+        const outFile = join(outputDir, `batch-${job.aspect.replace(":", "x")}-${Date.now()}.png`);
+        writeFileSync(outFile, Buffer.from(TINY_PNG_BASE64, "base64"));
+        return {
+          ok: true,
+          provider: "gflow",
+          model: job.model,
+          images: [{ local_path: outFile, width: 1024, height: 1024 }],
+        };
+      },
+    });
+
+    const ctx = {
+      commands: {
+        register: (cmd) => {
+          registeredCommands.push(cmd);
+          return () => {};
+        },
+      },
+      tools: {
+        register: (t) => {
+          registeredTools.push(t);
+          return () => {};
+        },
+      },
+      webServer: {
+        register: () => () => {},
+      },
+      effect: () => {},
+    };
+    apply(ctx, { runtime: rt });
+
+    // 校验 3 个原生工具注册
+    assert.deepEqual(
+      registeredTools.map((t) => t.name).sort(),
+      ["banana_canvas_arrange", "banana_canvas_generate", "banana_canvas_inspect"],
+    );
+
+    const canvasCmd = registeredCommands.find((c) => c.name === "canvas");
+    assert.ok(canvasCmd);
+
+    // 1. /canvas batch 并发生成 3 个比例并自动排布
+    const batchReply = await canvasCmd.handler({
+      rawInput: "batch --aspects 1:1,3:4,16:9 赛博橘猫宇航员",
+      session: { id: "sess-batch" },
+    });
+    assert.match(batchReply, /批量套图完成/);
+    assert.match(batchReply, /1:1/);
+    assert.match(batchReply, /3:4/);
+    assert.match(batchReply, /16:9/);
+
+    // 2. /canvas list 列出全部 3 张节点
+    const listReply = await canvasCmd.handler({
+      rawInput: "list",
+      session: { id: "sess-batch" },
+    });
+    assert.match(listReply, /共 3 个节点/);
+
+    // 3. GET /summary 返回完整结构化摘要
+    const summaryRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/summary");
+    const { res: sr, done: sd } = makeMockRes();
+    summaryRoute.handler(makeMockReq("GET", "/plugins/banana-canvas/summary?sessionId=sess-batch"), sr);
+    const sumBody = (await sd).json();
+    assert.equal(sumBody.ok, true);
+    assert.equal(sumBody.summary.nodeCount, 3);
+    assert.equal(sumBody.summary.imageCount, 3);
+
+    // 4. POST /arrange 自动网格对齐
+    const arrangeRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/arrange");
+    const { res: ar, done: ad } = makeMockRes();
+    arrangeRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/arrange", { sessionId: "sess-batch", cols: 2 }),
+      ar,
+    );
+    const arrBody = (await ad).json();
+    assert.equal(arrBody.ok, true);
+    assert.equal(arrBody.arrangedCount, 3);
+    assert.equal(arrBody.nodes[0].x, 100);
+    assert.equal(arrBody.nodes[0].y, 100);
+    assert.ok(arrBody.nodes[1].x > arrBody.nodes[0].x);
+    assert.ok(arrBody.nodes[2].y > arrBody.nodes[0].y);
+
+    // 5. /canvas arrange 命令
+    const arrangeReply = await canvasCmd.handler({
+      rawInput: "arrange",
+      session: { id: "sess-batch" },
+    });
+    assert.match(arrangeReply, /已为当前会话.*排布 \*\*3\*\* 个画布节点/);
+
+    // 6. 原生工具 banana_canvas_inspect 可直接执行
+    const inspectTool = registeredTools.find((t) => t.name === "banana_canvas_inspect");
+    const inspected = await inspectTool.execute({ sessionId: "sess-batch" });
+    assert.equal(inspected.nodeCount, 3);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST /plugins/banana-canvas/export-zip 校验白名单并打包返回 zipPath 与 fileCount", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-zip-"));
+  try {
+    const zipCalls = [];
+    const revealed = [];
+    const downloadsDir = join(tmp, "downloads");
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      downloadsDir,
+      execZip: async ({ zipPath, filePaths }) => {
+        zipCalls.push({ zipPath, filePaths });
+        writeFileSync(zipPath, Buffer.from("PK\x05\x06" + "\x00".repeat(18)));
+      },
+      revealFn: async (p) => {
+        revealed.push(p);
+        return { ok: true };
+      },
+    });
+
+    const a1 = rt.saveDataUrlToAssets("sess-zip", TINY_PNG_DATA_URL, "a1");
+    const a2 = rt.saveDataUrlToAssets("sess-zip", TINY_PNG_DATA_URL, "a2");
+    await rt.enqueueSessionWrite("sess-zip", (st) => {
+      st.nodes.push(
+        { id: "z1", kind: "image", title: "图1", imagePath: a1.path, url: a1.url, x: 0, y: 0, cardWidth: 280, cardHeight: 280 },
+        { id: "z2", kind: "image", title: "图2", imagePath: a2.path, url: a2.url, x: 320, y: 0, cardWidth: 280, cardHeight: 280 },
+        { id: "z-bad", kind: "image", title: "非法路径", imagePath: "/etc/passwd", url: "", x: 640, y: 0, cardWidth: 280, cardHeight: 280 },
+      );
+      return st;
+    });
+
+    const zipRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/export-zip");
+    assert.ok(zipRoute);
+
+    // 1. 合法白名单节点打包成功
+    const { res, done } = makeMockRes();
+    zipRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/export-zip", {
+        sessionId: "sess-zip",
+        nodeIds: ["z1", "z2"],
+        title: "春日海报套图",
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 200);
+    const body = out.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.fileCount, 2);
+    assert.ok(body.zipPath.startsWith(downloadsDir));
+    assert.ok(body.zipPath.endsWith(".zip"));
+    assert.equal(zipCalls.length, 1);
+    assert.equal(revealed.length, 1);
+
+    // 2. 包含越界非法路径的节点被 403 拦截
+    const { res: badRes, done: badDone } = makeMockRes();
+    zipRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/export-zip", {
+        sessionId: "sess-zip",
+        nodeIds: ["z-bad"],
+        title: "越界测试",
+      }),
+      badRes,
+    );
+    const badOut = await badDone;
+    assert.equal(badOut.status, 403);
+    assert.equal(badOut.json().ok, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("state.frames 画板分组框持久化读写与老版本状态兼容", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-frames-"));
+  try {
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+    const stateRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/state");
+
+    // 1. 模拟老版本 state.json（没有 frames 字段），读取时自动补齐空数组
+    const legacyDir = join(tmp, "sessions", "sess-legacy");
+    mkdirSync(join(legacyDir, "assets"), { recursive: true });
+    writeFileSync(
+      join(legacyDir, "state.json"),
+      JSON.stringify({ version: 1, sessionId: "sess-legacy", viewport: { x: 0, y: 0, zoom: 1 }, nodes: [], edges: [] }),
+      "utf8",
+    );
+    const loadedLegacy = rt.loadSessionState("sess-legacy");
+    assert.deepEqual(loadedLegacy.frames, []);
+
+    // 2. 通过 POST /state 写入画板 frames 并持久读回
+    const sampleFrames = [
+      { id: "frame-1", title: "主视觉方案 A", x: 60, y: 40, width: 680, height: 420, color: "#facc15" },
+    ];
+    const { res, done } = makeMockRes();
+    stateRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/state", {
+        sessionId: "sess-legacy",
+        frames: sampleFrames,
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 200);
+    assert.deepEqual(out.json().state.frames, sampleFrames);
+
+    // 3. 重新加载核验落盘一致
+    const reloaded = rt.loadSessionState("sess-legacy");
+    assert.equal(reloaded.frames.length, 1);
+    assert.equal(reloaded.frames[0].title, "主视觉方案 A");
+    assert.equal(reloaded.frames[0].width, 680);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
