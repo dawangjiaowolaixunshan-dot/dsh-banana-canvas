@@ -8,6 +8,7 @@ import vm from "node:vm";
 import {
   apply,
   buildAnnotatedEditPrompt,
+  buildCompositeBlendPrompt,
   buildGflowArgs,
   createBananaCanvasRuntime,
   detectImageDimensions,
@@ -1428,4 +1429,281 @@ test("openBananaCanvasEntry 传对象给 betterSidebar.openTab 并注册文件�
     mod.extractLocalPathFromUrlOrRaw("/plugins/agy-link/media?path=%2FUsers%2Fdemo%2Fa.png"),
     "/Users/demo/a.png",
   );
+});
+
+test("buildCompositeBlendPrompt 包含前景位置/文字/Logo 100% 保真与光影融合约束", () => {
+  const promptSingle = buildCompositeBlendPrompt({ prompt: "暖阳午后窗边柔光", foregroundCount: 1 });
+  assert.match(promptSingle, /参考图 1/);
+  assert.match(promptSingle, /参考图 2/);
+  assert.match(promptSingle, /参考图 3/);
+  assert.match(promptSingle, /位置|比例/);
+  assert.match(promptSingle, /包装印刷文字|Logo/);
+  assert.match(promptSingle, /接触阴影|contact shadows/);
+  assert.match(promptSingle, /边缘融光|edge light wrap/);
+  assert.match(promptSingle, /暖阳午后窗边柔光/);
+
+  const promptMulti = buildCompositeBlendPrompt({ foregroundCount: 2 });
+  assert.match(promptMulti, /参考图 2 至 图 3/);
+  assert.match(promptMulti, /参考图 4/);
+});
+
+test("POST /plugins/banana-canvas/cutout 生成透明子节点与 cutout 连线，未安装工具时优雅回退", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-cutout-"));
+  try {
+    const cutoutCalls = [];
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      cutoutBin: join(tmp, "nonexistent-cutout.py"),
+      execCutout: async ({ inputPath, outputPath, despill }) => {
+        cutoutCalls.push({ inputPath, outputPath, despill });
+        writeFileSync(outputPath, Buffer.from(TINY_PNG_BASE64, "base64"));
+      },
+      probeProviders: async () => ({
+        geminiWeb: { ok: false, url: "http://127.0.0.1:9000/mcp" },
+        localai: { ok: false, presets: [] },
+      }),
+    });
+
+    // 先上传一张源图并写入节点
+    const uploaded = rt.saveDataUrlToAssets("sess-cut", TINY_PNG_DATA_URL, "src");
+    await rt.enqueueSessionWrite("sess-cut", (st) => {
+      st.nodes.push({
+        id: "node-src-1",
+        kind: "image",
+        title: "精华液瓶子",
+        imagePath: uploaded.path,
+        url: uploaded.url,
+        width: 1,
+        height: 1,
+        x: 100,
+        y: 120,
+        cardWidth: 280,
+        cardHeight: 280,
+      });
+      return st;
+    });
+
+    // 1. 正常调用 mock 离线抠图器
+    const cutoutRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/cutout");
+    assert.ok(cutoutRoute, "应注册 /plugins/banana-canvas/cutout 路由");
+
+    const { res, done } = makeMockRes();
+    cutoutRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/cutout", {
+        sessionId: "sess-cut",
+        sourceNodeId: "node-src-1",
+        sourceImagePath: uploaded.path,
+        despill: true,
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 200);
+    const body = out.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.engine, "local-birefnet");
+    assert.equal(cutoutCalls.length, 1);
+    assert.equal(cutoutCalls[0].despill, true);
+    assert.equal(body.node.isCutout, true);
+    assert.equal(body.node.hasAlpha, true);
+    assert.equal(body.node.parentId, "node-src-1");
+    assert.equal(existsSync(body.node.imagePath), true);
+    assert.equal(body.edge.from, "node-src-1");
+    assert.equal(body.edge.to, body.node.id);
+    assert.equal(body.edge.kind, "cutout");
+
+    const savedState = rt.loadSessionState("sess-cut");
+    assert.equal(savedState.nodes.length, 2);
+    assert.equal(savedState.edges.length, 1);
+
+    // 2. 未安装本地工具且无 mock 时优雅回退不崩溃，同时 health 正确上报 capabilities.localCutout
+    const rtMissing = createBananaCanvasRuntime({
+      baseDir: tmp,
+      cutoutBin: join(tmp, "does-not-exist-cutout.py"),
+      probeProviders: async () => ({
+        geminiWeb: { ok: false, url: "http://127.0.0.1:9000/mcp" },
+        localai: { ok: false, presets: [] },
+      }),
+    });
+    const health = await rtMissing.checkHealth();
+    assert.equal(health.capabilities.localCutout, false);
+
+    const missingRoute = rtMissing.getRoutes().find((r) => r.path === "/plugins/banana-canvas/cutout");
+    const { res: res2, done: done2 } = makeMockRes();
+    missingRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/cutout", {
+        sessionId: "sess-cut",
+        sourceNodeId: "node-src-1",
+        sourceImagePath: uploaded.path,
+      }),
+      res2,
+    );
+    const out2 = await done2;
+    assert.equal(out2.status, 200);
+    const body2 = out2.json();
+    assert.equal(body2.ok, false);
+    assert.equal(body2.fallbackSuggested, "banana-alpha");
+    assert.match(body2.error, /未检测到本地离线抠图工具/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST /plugins/banana-canvas/generate (mode: blend) 落盘布局引导图、组装多参考图并建立双血缘连线", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-blend-"));
+  try {
+    const capturedCalls = [];
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      execGflow: async ({ job, refs, outputDir }) => {
+        capturedCalls.push({ job, refs });
+        const outFile = join(outputDir, "blended-out.png");
+        writeFileSync(outFile, Buffer.from(TINY_PNG_BASE64, "base64"));
+        return {
+          ok: true,
+          provider: "gflow",
+          model: job.model,
+          images: [{ local_path: outFile, width: 1024, height: 1024 }],
+        };
+      },
+      probeProviders: async () => ({
+        geminiWeb: { ok: false, url: "http://127.0.0.1:9000/mcp" },
+        localai: { ok: false, presets: [] },
+      }),
+    });
+
+    const bgAsset = rt.saveDataUrlToAssets("sess-blend", TINY_PNG_DATA_URL, "bg");
+    const fgAsset = rt.saveDataUrlToAssets("sess-blend", TINY_PNG_DATA_URL, "fg");
+    await rt.enqueueSessionWrite("sess-blend", (st) => {
+      st.nodes.push(
+        {
+          id: "node-bg",
+          kind: "image",
+          title: "木桌背景",
+          imagePath: bgAsset.path,
+          url: bgAsset.url,
+          width: 1024,
+          height: 1024,
+          x: 100,
+          y: 100,
+          cardWidth: 320,
+          cardHeight: 320,
+        },
+        {
+          id: "node-fg",
+          kind: "image",
+          title: "透明商品",
+          imagePath: fgAsset.path,
+          url: fgAsset.url,
+          width: 512,
+          height: 512,
+          x: 160,
+          y: 180,
+          cardWidth: 160,
+          cardHeight: 160,
+          isCutout: true,
+          hasAlpha: true,
+        },
+      );
+      return st;
+    });
+
+    const genRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/generate");
+    const { res, done } = makeMockRes();
+    genRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/generate", {
+        sessionId: "sess-blend",
+        mode: "blend",
+        provider: "gflow",
+        prompt: "清晨柔光与木桌自然倒影",
+        sourceNodeId: "node-bg",
+        backgroundImagePath: bgAsset.path,
+        foregroundPaths: [fgAsset.path],
+        extraRefNodeIds: ["node-fg"],
+        compositeLayoutDataUrl: TINY_PNG_DATA_URL,
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 202);
+    const jobId = out.json().job.id;
+
+    await new Promise((r) => setTimeout(r, 60));
+
+    const job = rt.getJob(jobId);
+    assert.equal(job.status, "completed");
+    assert.equal(job.mode, "blend");
+    assert.equal(capturedCalls.length, 1);
+    assert.equal(capturedCalls[0].refs.length, 3);
+    assert.equal(existsSync(capturedCalls[0].refs[0]), true, "拼贴布局引导图应落盘");
+    assert.equal(capturedCalls[0].refs[1], fgAsset.path);
+    assert.equal(capturedCalls[0].refs[2], bgAsset.path);
+    assert.match(capturedCalls[0].job.finalPrompt, /接触阴影|contact shadows/);
+
+    const st = rt.loadSessionState("sess-blend");
+    assert.equal(st.nodes.length, 3);
+    const blendedNode = st.nodes.find((n) => n.mode === "blend");
+    assert.ok(blendedNode, "应创建 mode=blend 的融合节点");
+    const bgEdge = st.edges.find((e) => e.from === "node-bg" && e.to === blendedNode.id);
+    const fgEdge = st.edges.find((e) => e.from === "node-fg" && e.to === blendedNode.id);
+    assert.ok(bgEdge, "应建立背景节点到融合节点的血缘连线");
+    assert.ok(fgEdge, "应建立前景节点到融合节点的血缘连线");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("POST /plugins/banana-canvas/stitch-save 落盘羽化回贴图、保留 rawGeneratedPath 并标记 pixelLocked", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-stitch-"));
+  try {
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+    const rawAsset = rt.saveDataUrlToAssets("sess-stitch", TINY_PNG_DATA_URL, "raw-gen");
+    await rt.enqueueSessionWrite("sess-stitch", (st) => {
+      st.nodes.push({
+        id: "node-gen-1",
+        kind: "image",
+        title: "局部改图结果",
+        imagePath: rawAsset.path,
+        url: rawAsset.url,
+        width: 1,
+        height: 1,
+        x: 420,
+        y: 120,
+        cardWidth: 280,
+        cardHeight: 280,
+      });
+      return st;
+    });
+
+    const stitchRoute = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/stitch-save");
+    assert.ok(stitchRoute, "应注册 /plugins/banana-canvas/stitch-save 路由");
+
+    const { res, done } = makeMockRes();
+    stitchRoute.handler(
+      makeMockReq("POST", "/plugins/banana-canvas/stitch-save", {
+        sessionId: "sess-stitch",
+        nodeId: "node-gen-1",
+        stitchedDataUrl: TINY_PNG_DATA_URL,
+        featherPx: 14,
+      }),
+      res,
+    );
+    const out = await done;
+    assert.equal(out.status, 200);
+    const body = out.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.node.pixelLocked, true);
+    assert.equal(body.node.featherPx, 14);
+    assert.equal(body.node.rawGeneratedPath, rawAsset.path);
+    assert.notEqual(body.node.imagePath, rawAsset.path);
+    assert.equal(existsSync(body.node.imagePath), true);
+
+    const saved = rt.loadSessionState("sess-stitch");
+    const nodeInState = saved.nodes.find((n) => n.id === "node-gen-1");
+    assert.equal(nodeInState.pixelLocked, true);
+    assert.equal(nodeInState.rawGeneratedPath, rawAsset.path);
+    assert.equal(nodeInState.imagePath, body.node.imagePath);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

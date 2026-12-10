@@ -39,6 +39,8 @@ export const name = "dsh-banana-canvas";
 export const inject = ["commands"];
 
 export const DEFAULT_GFLOW_BIN = process.env.DSH_BANANA_GFLOW_BIN || join(homedir(), ".local", "bin", "gflow");
+export const DEFAULT_CUTOUT_BIN =
+  process.env.DSH_BANANA_CUTOUT_BIN || join(homedir(), "LocalAI", "tools", "matting", "cutout_cli.py");
 export const DEFAULT_PROJECT_ID = String(process.env.DSH_BANANA_PROJECT_ID || "").trim();
 export const DEFAULT_BASE_DIR = join(homedir(), ".dsh", "banana-canvas");
 export const DEFAULT_GFLOW_DOWNLOAD_DIR = join(homedir(), "Downloads", "gflow-cli");
@@ -375,6 +377,31 @@ export function buildAnnotatedEditPrompt({ prompt = "", annotations = [], extraR
   return lines.join("\n");
 }
 
+export function buildCompositeBlendPrompt({ prompt = "", foregroundCount = 1 } = {}) {
+  const fgNum = Math.max(1, Number.parseInt(String(foregroundCount ?? 1), 10) || 1);
+  const fgRangeText = fgNum === 1 ? "参考图 2（Image 2）" : `参考图 2 至 图 ${1 + fgNum}（Image 2..${1 + fgNum}）`;
+  const bgIndex = 2 + fgNum;
+
+  const lines = [
+    "这是一次高精度自由摆位商业光影融合任务（High-Precision Composite Relighting & Harmonization）：",
+    "- 参考图 1（Image 1）：用户在画布上精确摆好位置、大小与构图关系的拼贴布局图（Composite Layout Guide）。请严格以图 1 的前景摆位、比例与透视关系为唯一构图基准。",
+    `- ${fgRangeText}：干净的透明底前景商品/主体原图，用于像素级还原前景的所有外观细节、包装文字、数字与 Logo 标识。`,
+    `- 参考图 ${bgIndex}（Image ${bgIndex}）：干净的原始背景场景图，作为光照方向、环境色温与空间纵深的依据。`,
+    "",
+    "硬性保真与光影融合约束（CRITICAL RELIGHTING CONSTRAINTS）：",
+    "1. 严格锁定前景主体的位置、大小比例、外形轮廓、包装印刷文字、图案与品牌 Logo 100% 保持原样，严禁变形、重绘文字、篡改 Logo 或擅自移动主体位置！（STRICTLY preserve the foreground subject's exact position, scale, silhouette, packaging typography, text, and brand logos 100% unchanged.）",
+    "2. 为前景主体与背景交界处补齐真实自然的物理接触阴影（contact shadows）、环境遮蔽（ambient occlusion）与桌面/地面微弱倒影反射（environmental reflections）。",
+    "3. 根据背景主光源方向为前景边缘补齐自然的环境融光（edge light wrap）、柔和反光与全局色温/影调统一（global lighting & color grading harmonization），彻底消除硬抠图粘贴感，呈现原生实拍商业摄影质感。",
+  ];
+
+  const trimmed = String(prompt || "").trim();
+  if (trimmed) {
+    lines.push("", `补充光影与氛围要求（Additional Guidance）：${trimmed}`);
+  }
+
+  return lines.join("\n");
+}
+
 export function buildGflowArgs({
   mode = "t2i",
   prompt = "",
@@ -612,6 +639,7 @@ function defaultRevealFile(targetPath) {
 export function createBananaCanvasRuntime({
   baseDir = DEFAULT_BASE_DIR,
   gflowBin = DEFAULT_GFLOW_BIN,
+  cutoutBin = DEFAULT_CUTOUT_BIN,
   defaultProjectId = DEFAULT_PROJECT_ID,
   gflowDailyLimit = DEFAULT_GFLOW_DAILY_LIMIT,
   browserOsMcpUrl = DEFAULT_BROWSEROS_MCP_URL,
@@ -621,6 +649,7 @@ export function createBananaCanvasRuntime({
   revealFn = defaultRevealFile,
   allowedRoots = [],
   execGflow = null,
+  execCutout = null,
   execGeminiWeb = null,
   execChatGptWeb = null,
   execOpenAiCompat = null,
@@ -661,6 +690,10 @@ export function createBananaCanvasRuntime({
       }
       if (node?.annotatedPath) {
         const p = normalizeLocalPath(node.annotatedPath);
+        if (p) registeredPaths.add(p);
+      }
+      if (node?.rawGeneratedPath) {
+        const p = normalizeLocalPath(node.rawGeneratedPath);
         if (p) registeredPaths.add(p);
       }
     }
@@ -921,6 +954,9 @@ export function createBananaCanvasRuntime({
       models: SUPPORTED_MODELS,
       aspects: SUPPORTED_ASPECTS,
       defaultProjectId,
+      capabilities: {
+        localCutout: Boolean(cutoutBin && existsSync(cutoutBin)),
+      },
       providers,
       providerConfig,
       usage,
@@ -1005,12 +1041,39 @@ export function createBananaCanvasRuntime({
       : [];
 
     const sourceImagePath = normalizeLocalPath(payload.sourceImagePath || "");
-    const isAnnotatedMode = Boolean(payload.annotatedImageDataUrl) && Boolean(sourceImagePath);
+    const requestedMode = String(payload.mode || "").trim().toLowerCase();
+    const isBlendMode = requestedMode === "blend";
+    const isAnnotatedMode = !isBlendMode && Boolean(payload.annotatedImageDataUrl) && Boolean(sourceImagePath);
 
     let finalPrompt = rawPrompt;
-    let effectiveMode = String(payload.mode || "").toLowerCase();
+    let effectiveMode = requestedMode;
+    let jobType = requestedMode || "t2i";
 
-    if (isAnnotatedMode) {
+    if (isBlendMode) {
+      if (!payload.compositeLayoutDataUrl) {
+        throw new Error("光影融合模式缺少画布拼贴布局图 compositeLayoutDataUrl");
+      }
+      const savedLayout = saveDataUrlToAssets(sessionId, payload.compositeLayoutDataUrl, "blend-layout");
+      annotatedPath = savedLayout.path;
+      const backgroundImagePath = normalizeLocalPath(payload.backgroundImagePath || payload.sourceImagePath || "");
+      const foregroundPaths = (Array.isArray(payload.foregroundPaths) ? payload.foregroundPaths : [])
+        .map((p) => normalizeLocalPath(p))
+        .filter(Boolean);
+      const rawRefSeq = [annotatedPath, ...foregroundPaths, backgroundImagePath, ...extraRefs].filter(Boolean);
+      const dedupedRefs = [];
+      for (const p of rawRefSeq) {
+        if (!dedupedRefs.includes(p)) dedupedRefs.push(p);
+      }
+      for (const p of dedupedRefs.slice(0, modelSpec.maxRefs)) {
+        refs.push(p);
+      }
+      finalPrompt = buildCompositeBlendPrompt({
+        prompt: rawPrompt,
+        foregroundCount: Math.max(1, foregroundPaths.length),
+      });
+      effectiveMode = "i2i";
+      jobType = "blend";
+    } else if (isAnnotatedMode) {
       const savedGuide = saveDataUrlToAssets(sessionId, payload.annotatedImageDataUrl, "guide");
       annotatedPath = savedGuide.path;
       refs.push(sourceImagePath, annotatedPath, ...extraRefs);
@@ -1020,12 +1083,14 @@ export function createBananaCanvasRuntime({
         extraRefCount: extraRefs.length,
       });
       effectiveMode = "i2i";
+      jobType = "annotated-edit";
     } else {
       if (sourceImagePath) refs.push(sourceImagePath);
       for (const p of extraRefs) {
         if (!refs.includes(p)) refs.push(p);
       }
       effectiveMode = refs.length > 0 ? "i2i" : "t2i";
+      jobType = effectiveMode;
     }
 
     if (!finalPrompt) {
@@ -1051,8 +1116,8 @@ export function createBananaCanvasRuntime({
     const job = {
       id: jobId,
       sessionId,
-      type: isAnnotatedMode ? "annotated-edit" : effectiveMode,
-      mode: effectiveMode,
+      type: jobType,
+      mode: isBlendMode ? "blend" : effectiveMode,
       status: "queued",
       requestedProvider,
       provider: requestedProvider === "auto" ? "gflow" : requestedProvider,
@@ -1060,7 +1125,7 @@ export function createBananaCanvasRuntime({
       openaiProfileId,
       fallbackFrom: "",
       fallbackReason: "",
-      prompt: rawPrompt || finalPrompt.slice(0, 120),
+      prompt: rawPrompt || (isBlendMode ? "光影融合" : finalPrompt.slice(0, 120)),
       finalPrompt,
       model: modelSpec.id,
       aspect,
@@ -1284,10 +1349,13 @@ export function createBananaCanvasRuntime({
         const node = {
           id: nodeId,
           kind: "image",
+          mode: job.mode || job.type || "t2i",
           title:
             job.type === "upscale"
               ? `${(job.scale || "2k").toUpperCase()} 超清版`
-              : (job.prompt || "生成图像").slice(0, 32),
+              : job.mode === "blend"
+                ? (job.prompt || "光影融合").slice(0, 32)
+                : (job.prompt || "生成图像").slice(0, 32),
           imagePath: out.path,
           url: out.url,
           mediaName: out.mediaName,
@@ -1320,7 +1388,7 @@ export function createBananaCanvasRuntime({
             id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
             from: job.sourceNodeId,
             to: nodeId,
-            kind: job.type === "upscale" ? "upscale" : "parent",
+            kind: job.type === "upscale" ? "upscale" : job.mode === "blend" ? "blend" : "parent",
             prompt: job.prompt,
             model: effectiveModel,
             provider: effectiveProvider,
@@ -1333,7 +1401,7 @@ export function createBananaCanvasRuntime({
               id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
               from: refId,
               to: nodeId,
-              kind: "ref",
+              kind: job.mode === "blend" ? "blend" : "ref",
               prompt: job.prompt,
               model: effectiveModel,
               provider: effectiveProvider,
@@ -1825,6 +1893,209 @@ export function createBananaCanvasRuntime({
     return sendJson(res, 405, { ok: false, error: "仅支持 GET 或 POST 请求" });
   }
 
+  async function runCutoutSubprocess(inputPath, outputPath, despill = true) {
+    if (typeof execCutout === "function") {
+      await execCutout({ inputPath, outputPath, despill: Boolean(despill), cutoutBin });
+      return;
+    }
+    const cliArgs = ["--input", inputPath, "--output", outputPath];
+    if (despill) cliArgs.push("--despill");
+
+    let hasExecBit = false;
+    try {
+      hasExecBit = Boolean(statSync(cutoutBin).mode & 0o111);
+    } catch {}
+
+    const cmd = hasExecBit ? cutoutBin : "python3";
+    const spawnArgs = hasExecBit ? cliArgs : [cutoutBin, ...cliArgs];
+
+    await new Promise((resolvePromise, rejectPromise) => {
+      let stderr = "";
+      let child;
+      try {
+        child = spawnFn(cmd, spawnArgs, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env },
+        });
+      } catch (err) {
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+        return;
+      }
+      child.stderr?.on("data", (chunk) => {
+        stderr += chunk.toString("utf8");
+      });
+      child.on("error", (err) => {
+        rejectPromise(err instanceof Error ? err : new Error(String(err)));
+      });
+      child.on("close", (code) => {
+        if (code !== 0) {
+          const tail = stderr.trim().split(/\r?\n/).slice(-3).join(" | ");
+          rejectPromise(new Error(tail || `离线抠图工具退出码 ${code}`));
+          return;
+        }
+        resolvePromise();
+      });
+    });
+  }
+
+  async function handleCutout(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const sessionId = sanitizeSessionId(body.sessionId || "default");
+      const sourceNodeId = String(body.sourceNodeId || "").trim();
+      const despill = body.despill !== false;
+
+      const currentState = loadSessionState(sessionId);
+      const sourceNode = sourceNodeId ? currentState.nodes.find((n) => n.id === sourceNodeId) || null : null;
+      const rawSrc = String(body.sourceImagePath || sourceNode?.imagePath || "").trim();
+      if (!rawSrc) {
+        return sendJson(res, 400, { ok: false, error: "缺少待抠图的源图片路径" });
+      }
+      const check = isPathAllowedForRead(rawSrc, { baseDir, allowedRoots, registeredPaths });
+      if (!check.ok) {
+        return sendJson(res, 403, { ok: false, error: check.reason });
+      }
+      if (!existsSync(check.path)) {
+        return sendJson(res, 404, { ok: false, error: "源图片文件不存在" });
+      }
+
+      if (typeof execCutout !== "function" && (!cutoutBin || !existsSync(cutoutBin))) {
+        return sendJson(res, 200, {
+          ok: false,
+          fallbackSuggested: "banana-alpha",
+          error: "未检测到本地离线抠图工具，可直接使用 Banana 3 透明底生成",
+        });
+      }
+
+      const { assetsDir } = ensureSessionDirs(sessionId);
+      const outFileName = `cutout-${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+      const outputPath = join(assetsDir, outFileName);
+
+      await runCutoutSubprocess(check.path, outputPath, despill);
+
+      if (!existsSync(outputPath) || statSync(outputPath).size <= 0) {
+        return sendJson(res, 500, { ok: false, error: "离线抠图未生成有效透明 PNG 文件" });
+      }
+
+      registeredPaths.add(outputPath);
+      const dims = readImageDimensionsFromFile(outputPath);
+      const geom = computeCardGeometry(dims.width, dims.height);
+
+      let createdNode = null;
+      let createdEdge = null;
+      await enqueueSessionWrite(sessionId, (state) => {
+        const parentNode = sourceNodeId ? state.nodes.find((n) => n.id === sourceNodeId) || null : null;
+        const positions = computeNextNodePositions(state.nodes, parentNode, 1, geom.cardWidth, geom.cardHeight);
+        const nodeId = `node-${Date.now()}-${randomUUID().slice(0, 6)}`;
+        const baseTitle = (parentNode?.title || basename(check.path, extname(check.path)) || "图像").slice(0, 22);
+        createdNode = {
+          id: nodeId,
+          kind: "image",
+          title: `${baseTitle} · 透明底`,
+          imagePath: outputPath,
+          url: buildFileUrl(outputPath),
+          width: dims.width,
+          height: dims.height,
+          x: positions[0].x,
+          y: positions[0].y,
+          cardWidth: geom.cardWidth,
+          cardHeight: geom.cardHeight,
+          isCutout: true,
+          hasAlpha: true,
+          parentId: sourceNodeId || "",
+          parentNodeId: sourceNodeId || "",
+          provider: "local-birefnet",
+          model: "birefnet",
+          createdAt: Date.now(),
+        };
+        state.nodes.push(createdNode);
+
+        if (sourceNodeId) {
+          createdEdge = {
+            id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
+            from: sourceNodeId,
+            to: nodeId,
+            kind: "cutout",
+            prompt: "离线 BiRefNet 秒抠透明底",
+            model: "birefnet",
+            provider: "local-birefnet",
+            createdAt: Date.now(),
+          };
+          state.edges.push(createdEdge);
+        }
+        return state;
+      });
+
+      return sendJson(res, 200, {
+        ok: true,
+        node: createdNode,
+        edge: createdEdge,
+        engine: "local-birefnet",
+      });
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: `离线抠图失败：${err instanceof Error ? err.message : String(err)}` });
+    }
+  }
+
+  async function handleStitchSave(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const sessionId = sanitizeSessionId(body.sessionId || "default");
+      const nodeId = String(body.nodeId || "").trim();
+      const stitchedDataUrl = String(body.stitchedDataUrl || "").trim();
+      const featherPx = Math.max(0, Number(body.featherPx) || 0);
+
+      if (!nodeId) {
+        return sendJson(res, 400, { ok: false, error: "缺少目标节点 nodeId" });
+      }
+      if (!stitchedDataUrl) {
+        return sendJson(res, 400, { ok: false, error: "缺少羽化回贴图 stitchedDataUrl" });
+      }
+
+      const saved = saveDataUrlToAssets(sessionId, stitchedDataUrl, "stitched");
+      let updatedNode = null;
+      await enqueueSessionWrite(sessionId, (state) => {
+        const idx = state.nodes.findIndex((n) => n.id === nodeId);
+        if (idx < 0) return state;
+        const target = state.nodes[idx];
+        const rawGeneratedPath = target.rawGeneratedPath || target.imagePath || "";
+        if (rawGeneratedPath) {
+          const normRaw = normalizeLocalPath(rawGeneratedPath);
+          if (normRaw) registeredPaths.add(normRaw);
+        }
+        updatedNode = {
+          ...target,
+          rawGeneratedPath,
+          rawGeneratedUrl: rawGeneratedPath ? buildFileUrl(rawGeneratedPath) : "",
+          imagePath: saved.path,
+          url: saved.url,
+          width: saved.width > 0 ? saved.width : target.width,
+          height: saved.height > 0 ? saved.height : target.height,
+          pixelLocked: true,
+          featherPx,
+        };
+        state.nodes[idx] = updatedNode;
+        return state;
+      });
+
+      if (!updatedNode) {
+        return sendJson(res, 404, { ok: false, error: "未找到对应的画布节点" });
+      }
+
+      return sendJson(res, 200, { ok: true, node: updatedNode });
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+
   function getRoutes() {
     return [
       { kind: "exact", path: "/plugins/banana-canvas/health", handler: (req, res) => void handleHealth(req, res) },
@@ -1837,6 +2108,12 @@ export function createBananaCanvasRuntime({
       { kind: "exact", path: "/plugins/banana-canvas/upload", handler: (req, res) => void handleUpload(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/file", handler: (req, res) => void handleFile(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/generate", handler: (req, res) => void handleGenerate(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/cutout", handler: (req, res) => void handleCutout(req, res) },
+      {
+        kind: "exact",
+        path: "/plugins/banana-canvas/stitch-save",
+        handler: (req, res) => void handleStitchSave(req, res),
+      },
       { kind: "exact", path: "/plugins/banana-canvas/job", handler: (req, res) => void handleJob(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/jobs", handler: (req, res) => void handleJobs(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/job/cancel", handler: (req, res) => void handleJobCancel(req, res) },
@@ -1888,6 +2165,8 @@ export function createBananaCanvasRuntime({
       handleUpload,
       handleFile,
       handleGenerate,
+      handleCutout,
+      handleStitchSave,
       handleJob,
       handleJobs,
       handleJobCancel,

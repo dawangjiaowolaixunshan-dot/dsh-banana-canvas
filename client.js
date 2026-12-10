@@ -126,10 +126,10 @@ window.__ModuleLoader__.load({
       const w = Number(node?.width) || 0;
       const h = Number(node?.height) || 0;
       if (w > 0 && h > 0) {
-        return Math.max(140, Math.min(440, Math.round(cardW * (h / w))));
+        return Math.max(48, Math.min(2000, Math.round(cardW * (h / w))));
       }
       const fallback = Number(node?.cardHeight) || 280;
-      return Math.max(140, Math.min(440, fallback));
+      return Math.max(48, Math.min(2000, fallback));
     }
 
     function buildBezierPath(fromNode, toNode) {
@@ -1263,6 +1263,124 @@ window.__ModuleLoader__.load({
   pointer-events: none;
   white-space: nowrap;
 }
+
+/* v2.0 透明底棋盘格、缩放手柄、像素保护角标与光影融合浮条 */
+.dbc-node-frame--alpha {
+  background-color: rgba(24, 24, 28, 0.42);
+  background-image:
+    linear-gradient(45deg, rgba(255, 255, 255, 0.08) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(255, 255, 255, 0.08) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(255, 255, 255, 0.08) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(255, 255, 255, 0.08) 75%);
+  background-size: 14px 14px;
+  background-position: 0 0, 0 7px, 7px -7px, -7px 0;
+}
+.dbc-node-frame--alpha .dbc-node-img {
+  object-fit: contain;
+}
+.dbc-resize-handle {
+  position: absolute;
+  right: -6px;
+  bottom: -6px;
+  z-index: 6;
+  width: 18px;
+  height: 18px;
+  border-radius: 6px;
+  background: var(--dbc-glass-bg-strong);
+  border: 1.5px solid var(--dbc-accent);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.36);
+  cursor: nwse-resize;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+.dbc-resize-handle::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-right: 2px solid var(--dbc-accent);
+  border-bottom: 2px solid var(--dbc-accent);
+  border-radius: 1px;
+  transform: translate(-1px, -1px);
+}
+.dbc-resize-handle:hover {
+  transform: scale(1.12);
+  background: var(--dbc-accent);
+}
+.dbc-resize-handle:hover::after {
+  border-color: var(--dbc-accent-fg);
+}
+.dbc-node-corner-tag--lock {
+  left: 8px;
+  bottom: 8px;
+  background: rgba(16, 24, 32, 0.86);
+  color: #34d399;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  pointer-events: auto;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+.dbc-node-corner-tag--lock:hover {
+  background: rgba(16, 185, 129, 0.24);
+  border-color: #34d399;
+}
+.dbc-node-corner-tag--lock-raw {
+  color: #facc15;
+  border-color: rgba(250, 204, 21, 0.48);
+}
+.dbc-node-corner-tag--fallback-right {
+  left: auto;
+  right: 8px;
+}
+.dbc-pill-btn--blend {
+  background: rgba(250, 204, 21, 0.16);
+  border-color: rgba(250, 204, 21, 0.55);
+  color: var(--dbc-text);
+  font-weight: 600;
+}
+.dbc-pill-btn--blend:hover {
+  background: var(--dbc-accent);
+  color: var(--dbc-accent-fg);
+  border-color: var(--dbc-accent);
+}
+.dbc-blend-bar {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(520px, calc(100% - 32px));
+  padding: 6px 8px 6px 14px;
+  border-radius: 999px;
+  background: var(--dbc-glass-bg-strong);
+  border: 1px solid rgba(250, 204, 21, 0.42);
+  box-shadow: var(--dbc-shadow);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+.dbc-blend-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--dbc-text);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+.dbc-blend-input::placeholder {
+  color: var(--dbc-text-muted);
+}
+.dbc-annot-lock-on {
+  background: rgba(16, 185, 129, 0.22) !important;
+  border-color: rgba(52, 211, 153, 0.72) !important;
+  color: #6ee7b7 !important;
+  font-weight: 600;
+}
 `;
 
     function ensureStyles() {
@@ -1361,6 +1479,144 @@ window.__ModuleLoader__.load({
       }
     }
 
+    function loadHtmlImage(src) {
+      return new Promise((resolvePromise, rejectPromise) => {
+        const img = new Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => resolvePromise(img);
+        img.onerror = () => rejectPromise(new Error("加载画布图片失败"));
+        img.src = src;
+      });
+    }
+
+    function renderMaskOnCanvas(ctx2d, annotations, scaleFactor = 1, outW = 1024, outH = 1024) {
+      ctx2d.save();
+      ctx2d.fillStyle = "#ffffff";
+      ctx2d.strokeStyle = "#ffffff";
+      ctx2d.lineCap = "round";
+      ctx2d.lineJoin = "round";
+      const expandPad = Math.max(10, Math.round(14 * scaleFactor));
+
+      for (const item of annotations) {
+        if (item.tool === "brush" && Array.isArray(item.points) && item.points.length > 0) {
+          ctx2d.lineWidth = (item.strokeWidth || 14) * scaleFactor + expandPad * 1.4;
+          ctx2d.beginPath();
+          ctx2d.moveTo(item.points[0].x * scaleFactor, item.points[0].y * scaleFactor);
+          for (let i = 1; i < item.points.length; i++) {
+            ctx2d.lineTo(item.points[i].x * scaleFactor, item.points[i].y * scaleFactor);
+          }
+          ctx2d.stroke();
+        } else if (item.tool === "rect" && item.box) {
+          const rx = item.box.x * scaleFactor - expandPad;
+          const ry = item.box.y * scaleFactor - expandPad;
+          const rw = item.box.w * scaleFactor + expandPad * 2;
+          const rh = item.box.h * scaleFactor + expandPad * 2;
+          ctx2d.fillRect(rx, ry, rw, rh);
+        } else if (item.tool === "arrow" && item.start && item.end) {
+          const ex = item.end.x * scaleFactor;
+          const ey = item.end.y * scaleFactor;
+          const radius = Math.max(48, Math.round(Math.min(outW, outH) * 0.08));
+          ctx2d.beginPath();
+          ctx2d.arc(ex, ey, radius, 0, Math.PI * 2);
+          ctx2d.fill();
+        }
+      }
+      ctx2d.restore();
+    }
+
+    async function composeFeatherLockedImage(sourceImageUrl, generatedImageUrl, maskDataUrl, featherPx = 14) {
+      const [origImg, genImg, maskImg] = await Promise.all([
+        loadHtmlImage(sourceImageUrl),
+        loadHtmlImage(generatedImageUrl),
+        loadHtmlImage(maskDataUrl),
+      ]);
+      const w = origImg.naturalWidth || genImg.naturalWidth || 1024;
+      const h = origImg.naturalHeight || genImg.naturalHeight || 1024;
+
+      const outCanvas = document.createElement("canvas");
+      outCanvas.width = w;
+      outCanvas.height = h;
+      const outCtx = outCanvas.getContext("2d");
+      outCtx.drawImage(origImg, 0, 0, w, h);
+
+      const blurMaskCanvas = document.createElement("canvas");
+      blurMaskCanvas.width = w;
+      blurMaskCanvas.height = h;
+      const mCtx = blurMaskCanvas.getContext("2d");
+      const blurRadius = Math.max(0, Number(featherPx) || 0);
+      if (blurRadius > 0) {
+        mCtx.filter = `blur(${blurRadius}px)`;
+      }
+      mCtx.drawImage(maskImg, 0, 0, w, h);
+      mCtx.filter = "none";
+
+      const fgCanvas = document.createElement("canvas");
+      fgCanvas.width = w;
+      fgCanvas.height = h;
+      const fgCtx = fgCanvas.getContext("2d");
+      fgCtx.drawImage(genImg, 0, 0, w, h);
+      fgCtx.globalCompositeOperation = "destination-in";
+      fgCtx.drawImage(blurMaskCanvas, 0, 0, w, h);
+
+      outCtx.drawImage(fgCanvas, 0, 0, w, h);
+      return outCanvas.toDataURL("image/png");
+    }
+
+    async function composeFreeformBlendLayout(bgNode, fgNodes) {
+      const bgImg = await loadHtmlImage(buildFileUrl(bgNode.imagePath || bgNode.url));
+      const fgImgs = await Promise.all(
+        fgNodes.map((n) => loadHtmlImage(buildFileUrl(n.imagePath || n.url))),
+      );
+      const rawW = bgImg.naturalWidth || bgNode.width || 1024;
+      const rawH = bgImg.naturalHeight || bgNode.height || 1024;
+      const maxEdge = 2048;
+      const downscale = Math.max(rawW, rawH) > maxEdge ? maxEdge / Math.max(rawW, rawH) : 1;
+      const canvasW = Math.max(64, Math.round(rawW * downscale));
+      const canvasH = Math.max(64, Math.round(rawH * downscale));
+
+      const off = document.createElement("canvas");
+      off.width = canvasW;
+      off.height = canvasH;
+      const ctx2d = off.getContext("2d");
+      ctx2d.drawImage(bgImg, 0, 0, canvasW, canvasH);
+
+      const bgCardW = Number(bgNode.cardWidth) || 280;
+      const bgCardH = getCardHeight(bgNode);
+      const scaleX = canvasW / bgCardW;
+      const scaleY = canvasH / bgCardH;
+
+      for (let i = 0; i < fgNodes.length; i++) {
+        const fg = fgNodes[i];
+        const img = fgImgs[i];
+        const fgCardW = Number(fg.cardWidth) || 280;
+        const fgCardH = getCardHeight(fg);
+
+        let dx = ((Number(fg.x) || 0) - (Number(bgNode.x) || 0)) * scaleX;
+        let dy = ((Number(fg.y) || 0) - (Number(bgNode.y) || 0)) * scaleY;
+        let dw = fgCardW * scaleX;
+        let dh = fgCardH * scaleY;
+
+        // 若用户未拖叠而是平铺选中两张图，智能将前景居中偏下放置
+        const hasOverlap = dx + dw > 0 && dx < canvasW && dy + dh > 0 && dy < canvasH;
+        if (!hasOverlap) {
+          const imgRatio = (img.naturalWidth || 1) / (img.naturalHeight || 1);
+          dh = Math.round(canvasH * 0.56);
+          dw = Math.round(dh * imgRatio);
+          if (dw > canvasW * 0.72) {
+            dw = Math.round(canvasW * 0.72);
+            dh = Math.round(dw / imgRatio);
+          }
+          const offsetStep = fgNodes.length > 1 ? (i - (fgNodes.length - 1) / 2) * (dw * 0.45) : 0;
+          dx = Math.round((canvasW - dw) / 2 + offsetStep);
+          dy = Math.round(canvasH - dh - canvasH * 0.08);
+        }
+
+        ctx2d.drawImage(img, dx, dy, dw, dh);
+      }
+
+      return off.toDataURL("image/png");
+    }
+
     function createBananaCanvasComponent() {
       const React = resolveReact();
       if (!React || typeof React.createElement !== "function") return null;
@@ -1374,6 +1630,7 @@ window.__ModuleLoader__.load({
         const [globalPrompt, setGlobalPrompt] = useState("");
         const [imgSize, setImgSize] = useState({ w: 0, h: 0 });
         const [displaySize, setDisplaySize] = useState({ w: 600, h: 600 });
+        const [lockUnannotated, setLockUnannotated] = useState(true);
         const [submitting, setSubmitting] = useState(false);
 
         const imgRef = useRef(null);
@@ -1521,8 +1778,23 @@ window.__ModuleLoader__.load({
             const scaleFactor = outW / displaySize.w;
             renderAnnotationsOnCanvas(octx, annotations, scaleFactor);
             const annotatedImageDataUrl = off.toDataURL("image/png");
+
+            let maskDataUrl = "";
+            const featherPx = 14;
+            if (lockUnannotated && annotations.length > 0) {
+              const maskOff = document.createElement("canvas");
+              maskOff.width = outW;
+              maskOff.height = outH;
+              const mctx = maskOff.getContext("2d");
+              renderMaskOnCanvas(mctx, annotations, scaleFactor, outW, outH);
+              maskDataUrl = maskOff.toDataURL("image/png");
+            }
+
             await onSubmit({
               annotatedImageDataUrl,
+              maskDataUrl,
+              lockUnannotated: Boolean(lockUnannotated && annotations.length > 0),
+              featherPx,
               annotations: annotations.map((a) => ({
                 index: a.index,
                 tool: a.tool,
@@ -1579,6 +1851,16 @@ window.__ModuleLoader__.load({
                   },
                 }),
               ),
+            ),
+            h("span", { className: "dbc-pill-divider" }),
+            h(
+              "button",
+              {
+                className: `dbc-pill-btn ${lockUnannotated ? "dbc-annot-lock-on" : ""}`,
+                title: "开启后，改图完成会自动按柔边羽化蒙版回贴，100% 锁死未标注区域原图像素",
+                onClick: () => setLockUnannotated((v) => !v),
+              },
+              lockUnannotated ? "🔒 锁死未标注区域" : "🔓 全图自由重绘",
             ),
             h("span", { className: "dbc-pill-divider" }),
             h(
@@ -1687,7 +1969,7 @@ window.__ModuleLoader__.load({
                 disabled: submitting || (annotations.length === 0 && !globalPrompt.trim()),
                 onClick: handleConfirm,
               },
-              submitting ? "生成中…" : "生成",
+              submitting ? "生成中…" : "🍌 立即改图",
             ),
           ),
         );
@@ -2087,11 +2369,18 @@ window.__ModuleLoader__.load({
         const [upscaleMenuNodeId, setUpscaleMenuNodeId] = useState("");
         const [hoveredEdge, setHoveredEdge] = useState(null);
         const [toast, setToast] = useState("");
+        const [cutoutBusyId, setCutoutBusyId] = useState("");
+        const [blendBarOpen, setBlendBarOpen] = useState(false);
+        const [blendPrompt, setBlendPrompt] = useState("");
+        const [blendBusy, setBlendBusy] = useState(false);
+        const [showRawNodeIds, setShowRawNodeIds] = useState({});
 
         const stageRef = useRef(null);
         const fileInputRef = useRef(null);
         const panStateRef = useRef(null);
         const dragNodeRef = useRef(null);
+        const resizeNodeRef = useRef(null);
+        const pendingStitchMapRef = useRef(new Map());
         const saveTimerRef = useRef(null);
         const toastTimerRef = useRef(null);
         const spacePressedRef = useRef(false);
@@ -2318,13 +2607,53 @@ window.__ModuleLoader__.load({
                 if (!latest) continue;
                 if (latest.status === "completed") {
                   anyFinished = true;
-                  const fallbackTag = latest.fallbackFrom ? " · ⚡ 网页接力" : "";
-                  showToast(`已完成生成${fallbackTag}`);
+                  const stitchMeta = pendingStitchMapRef.current.get(latest.id);
+                  if (stitchMeta && Array.isArray(latest.createdNodeIds) && latest.createdNodeIds.length > 0) {
+                    pendingStitchMapRef.current.delete(latest.id);
+                    const outputs = Array.isArray(latest.outputs) ? latest.outputs : [];
+                    (async () => {
+                      let stitchedOk = 0;
+                      for (let idx = 0; idx < latest.createdNodeIds.length; idx++) {
+                        const nid = latest.createdNodeIds[idx];
+                        const outPath = outputs[idx]?.path || outputs[idx]?.url || "";
+                        if (!nid || !outPath) continue;
+                        try {
+                          const stitchedDataUrl = await composeFeatherLockedImage(
+                            buildFileUrl(stitchMeta.sourceImagePath),
+                            buildFileUrl(outPath),
+                            stitchMeta.maskDataUrl,
+                            stitchMeta.featherPx,
+                          );
+                          const sResp = await fetch(apiUrl("/plugins/banana-canvas/stitch-save"), {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                              sessionId,
+                              nodeId: nid,
+                              stitchedDataUrl,
+                              featherPx: stitchMeta.featherPx,
+                            }),
+                          });
+                          const sData = await sResp.json();
+                          if (sData?.ok) stitchedOk += 1;
+                        } catch {}
+                      }
+                      if (stitchedOk > 0) {
+                        void loadState(sessionId);
+                        showToast("已完成改图 · 🔒 未标注像素已锁死");
+                      }
+                    })();
+                  } else {
+                    const fallbackTag = latest.fallbackFrom ? " · ⚡ 网页接力" : "";
+                    showToast(latest.mode === "blend" ? `已完成光影融合${fallbackTag}` : `已完成生成${fallbackTag}`);
+                  }
                 } else if (latest.status === "failed") {
                   anyFinished = true;
+                  pendingStitchMapRef.current.delete(latest.id);
                   showToast(latest.error || "生图失败");
                 } else if (latest.status === "cancelled") {
                   anyFinished = true;
+                  pendingStitchMapRef.current.delete(latest.id);
                   showToast("已取消任务");
                 } else {
                   remaining.push(latest);
@@ -2450,12 +2779,16 @@ window.__ModuleLoader__.load({
 
         const handleStagePointerDown = (e) => {
           if (e.button !== 0 && e.button !== 1) return;
-          if (!spacePressedRef.current && e.target.closest(".dbc-node, .dbc-node-toolbar, .dbc-composer-wrap, .dbc-corner")) {
+          if (
+            !spacePressedRef.current &&
+            e.target.closest(".dbc-node, .dbc-node-toolbar, .dbc-resize-handle, .dbc-composer-wrap, .dbc-corner, .dbc-blend-bar")
+          ) {
             return;
           }
           if (!e.shiftKey) {
             setSelectedIds([]);
             setUpscaleMenuNodeId("");
+            setBlendBarOpen(false);
           }
           setPanning(true);
           panStateRef.current = {
@@ -2478,6 +2811,18 @@ window.__ModuleLoader__.load({
             }));
             return;
           }
+          if (resizeNodeRef.current) {
+            const r = resizeNodeRef.current;
+            const dx = (e.clientX - r.startX) / viewport.zoom;
+            const dy = (e.clientY - r.startY) / viewport.zoom;
+            const delta = Math.abs(dx) >= Math.abs(dy) ? dx : dy / (r.aspectRatio || 1);
+            const nextW = Math.max(72, Math.min(1200, Math.round(r.origW + delta)));
+            const nextH = Math.max(48, Math.round(nextW * (r.aspectRatio || 1)));
+            setNodes((prev) =>
+              prev.map((n) => (n.id === r.nodeId ? { ...n, cardWidth: nextW, cardHeight: nextH } : n)),
+            );
+            return;
+          }
           if (dragNodeRef.current) {
             const d = dragNodeRef.current;
             const dx = (e.clientX - d.startX) / viewport.zoom;
@@ -2496,9 +2841,23 @@ window.__ModuleLoader__.load({
             setPanning(false);
             scheduleSaveState(viewport, nodes, edges, settings);
           }
+          if (resizeNodeRef.current) {
+            resizeNodeRef.current = null;
+            scheduleSaveState(
+              latestStateRef.current.viewport,
+              latestStateRef.current.nodes,
+              latestStateRef.current.edges,
+              latestStateRef.current.settings,
+            );
+          }
           if (dragNodeRef.current) {
             dragNodeRef.current = null;
-            scheduleSaveState(viewport, nodes, edges, settings);
+            scheduleSaveState(
+              latestStateRef.current.viewport,
+              latestStateRef.current.nodes,
+              latestStateRef.current.edges,
+              latestStateRef.current.settings,
+            );
           }
         };
 
@@ -2611,7 +2970,15 @@ window.__ModuleLoader__.load({
           setPromptText("");
         };
 
-        const handleAnnotatedSubmit = async ({ annotatedImageDataUrl, annotations, prompt, includeExtraRefs }) => {
+        const handleAnnotatedSubmit = async ({
+          annotatedImageDataUrl,
+          maskDataUrl,
+          lockUnannotated,
+          featherPx,
+          annotations,
+          prompt,
+          includeExtraRefs,
+        }) => {
           const sourceNode = nodes.find((n) => n.id === annotatingNodeId);
           if (!sourceNode) return;
           const extraNodes = includeExtraRefs
@@ -2648,7 +3015,108 @@ window.__ModuleLoader__.load({
             showToast(data?.error || "改图失败");
             return;
           }
+          if (lockUnannotated && maskDataUrl && data.job?.id) {
+            pendingStitchMapRef.current.set(data.job.id, {
+              sourceImagePath: sourceNode.imagePath,
+              maskDataUrl,
+              featherPx: Number(featherPx) || 14,
+            });
+          }
           setActiveJobs((prev) => [data.job, ...prev]);
+        };
+
+        const handleCutoutNode = async (node) => {
+          if (!node?.imagePath || cutoutBusyId) return;
+          setCutoutBusyId(node.id);
+          try {
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/cutout"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                sourceNodeId: node.id,
+                sourceImagePath: node.imagePath,
+                despill: true,
+              }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "离线抠图不可用");
+              return;
+            }
+            if (data.node) {
+              setNodes((prev) => (prev.some((n) => n.id === data.node.id) ? prev : [...prev, data.node]));
+              setSelectedIds([data.node.id]);
+            }
+            if (data.edge) {
+              setEdges((prev) => (prev.some((e) => e.id === data.edge.id) ? prev : [...prev, data.edge]));
+            }
+            showToast("✂️ 已生成透明底 PNG");
+          } catch {
+            showToast("离线抠图请求失败");
+          } finally {
+            setCutoutBusyId("");
+          }
+        };
+
+        const handleConfirmBlend = async () => {
+          const picked = selectedIds
+            .map((id) => nodes.find((n) => n.id === id))
+            .filter((n) => n && n.imagePath);
+          if (picked.length < 2) {
+            showToast("请至少选中 2 张图片（背景 + 前景）");
+            return;
+          }
+          setBlendBusy(true);
+          try {
+            // 优先从非透明节点中选面积最大的作为背景，否则从全部选中节点中选面积最大者
+            const nonAlpha = picked.filter((n) => !n.isCutout && !n.hasAlpha);
+            const candidates = nonAlpha.length > 0 ? nonAlpha : picked;
+            const bgNode = candidates.reduce((best, cur) => {
+              const bestArea = (Number(best.cardWidth) || 280) * getCardHeight(best);
+              const curArea = (Number(cur.cardWidth) || 280) * getCardHeight(cur);
+              return curArea > bestArea ? cur : best;
+            }, candidates[0]);
+            const fgNodes = nodes.filter((n) => selectedIds.includes(n.id) && n.id !== bgNode.id && n.imagePath);
+
+            const compositeLayoutDataUrl = await composeFreeformBlendLayout(bgNode, fgNodes);
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/generate"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                mode: "blend",
+                provider: settings.provider || "auto",
+                localaiPreset: settings.localaiPreset || "qwen21",
+                openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
+                prompt: blendPrompt.trim(),
+                model: settings.model,
+                aspect: settings.aspect,
+                count: settings.count,
+                thinkingLevel: settings.thinkingLevel,
+                projectId: settings.projectId,
+                sourceNodeId: bgNode.id,
+                sourceImagePath: bgNode.imagePath,
+                backgroundImagePath: bgNode.imagePath,
+                foregroundPaths: fgNodes.map((n) => n.imagePath),
+                extraRefNodeIds: fgNodes.map((n) => n.id),
+                compositeLayoutDataUrl,
+              }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "光影融合启动失败");
+              return;
+            }
+            setActiveJobs((prev) => [data.job, ...prev]);
+            setBlendBarOpen(false);
+            setBlendPrompt("");
+            showToast("✨ 已提交光影融合…");
+          } catch (err) {
+            showToast(`光影融合准备失败：${err instanceof Error ? err.message : String(err)}`);
+          } finally {
+            setBlendBusy(false);
+          }
         };
 
         const handleUpscale = async (node, scale) => {
@@ -2790,6 +3258,18 @@ window.__ModuleLoader__.load({
             "div",
             { className: "dbc-corner dbc-corner--left" },
             h("button", { className: "dbc-pill-btn", onClick: () => fileInputRef.current?.click() }, "+ 导入图片"),
+            selectedIds.length >= 2
+              ? h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn dbc-pill-btn--blend",
+                    disabled: blendBusy,
+                    onClick: () => setBlendBarOpen((v) => !v),
+                    title: "按当前画布摆位与缩放比例，为前景补齐接触阴影与真实环境光影",
+                  },
+                  blendBusy ? "✨ 准备中…" : "✨ 光影融合",
+                )
+              : null,
             selectedIds.length === 2
               ? h(
                   "button",
@@ -2798,9 +3278,55 @@ window.__ModuleLoader__.load({
                 )
               : null,
             selectedIds.length > 1
-              ? h("button", { className: "dbc-pill-btn", onClick: () => setSelectedIds([]) }, "清空选中")
+              ? h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn",
+                    onClick: () => {
+                      setSelectedIds([]);
+                      setBlendBarOpen(false);
+                    },
+                  },
+                  "清空选中",
+                )
               : null,
           ),
+
+          blendBarOpen && selectedIds.length >= 2
+            ? h(
+                "div",
+                { className: "dbc-blend-bar", onPointerDown: (e) => e.stopPropagation() },
+                h("input", {
+                  className: "dbc-blend-input",
+                  autoFocus: true,
+                  placeholder: "光影 / 氛围补充（可留空直接融合）…",
+                  value: blendPrompt,
+                  onChange: (e) => setBlendPrompt(e.target.value),
+                  onKeyDown: (e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleConfirmBlend();
+                    } else if (e.key === "Escape") {
+                      setBlendBarOpen(false);
+                    }
+                  },
+                }),
+                h(
+                  "button",
+                  {
+                    className: "dbc-pill-btn dbc-pill-btn--active",
+                    disabled: blendBusy,
+                    onClick: () => void handleConfirmBlend(),
+                  },
+                  blendBusy ? "融合中…" : "✨ 立即融合",
+                ),
+                h(
+                  "button",
+                  { className: "dbc-pill-btn", onClick: () => setBlendBarOpen(false) },
+                  "✕",
+                ),
+              )
+            : null,
 
           // 右上角极简毛玻璃胶囊
           h(
@@ -2895,13 +3421,24 @@ window.__ModuleLoader__.load({
                     const d = buildBezierPath(fromGeo, toGeo);
                     const isRef = ed.kind === "ref";
                     const isUpscale = ed.kind === "upscale";
+                    const isCutout = ed.kind === "cutout";
+                    const isBlend = ed.kind === "blend";
+                    const strokeColor = isCutout
+                      ? "#06b6d4"
+                      : isBlend
+                        ? "#a855f7"
+                        : isUpscale
+                          ? "#10b981"
+                          : isRef
+                            ? "#60a5fa"
+                            : "#facc15";
                     return h("path", {
                       key: ed.id,
                       d,
                       className: "dbc-edge-path",
-                      stroke: isUpscale ? "#10b981" : isRef ? "#60a5fa" : "#facc15",
+                      stroke: strokeColor,
                       strokeDasharray: isRef ? "6 5" : undefined,
-                      opacity: 0.65,
+                      opacity: 0.68,
                       onMouseEnter: (e) => setHoveredEdge({ edge: ed, x: e.clientX, y: e.clientY }),
                       onMouseLeave: () => setHoveredEdge(null),
                     });
@@ -2917,6 +3454,10 @@ window.__ModuleLoader__.load({
                 const cardW = Number(node.cardWidth) || 280;
                 const cardH = getCardHeight(node);
                 const showUpscaleMenu = upscaleMenuNodeId === node.id;
+                const isAlpha = Boolean(node.isCutout || node.hasAlpha);
+                const isCutoutBusy = cutoutBusyId === node.id;
+                const showingRaw = Boolean(node.pixelLocked && node.rawGeneratedPath && showRawNodeIds[node.id]);
+                const displayImgPath = showingRaw ? node.rawGeneratedPath : node.imagePath || node.url;
 
                 return h(
                   "div",
@@ -2931,7 +3472,7 @@ window.__ModuleLoader__.load({
                     },
                     onPointerDown: (e) => {
                       if (e.button !== 0 || spacePressedRef.current) return;
-                      if (e.target.closest(".dbc-node-toolbar")) return;
+                      if (e.target.closest(".dbc-node-toolbar, .dbc-resize-handle, .dbc-node-corner-tag--lock")) return;
                       handleSelectNode(node.id, e);
                       dragNodeRef.current = {
                         nodeId: node.id,
@@ -2952,6 +3493,15 @@ window.__ModuleLoader__.load({
                         "div",
                         { className: "dbc-node-toolbar", onPointerDown: (e) => e.stopPropagation() },
                         h("button", { onClick: () => setAnnotatingNodeId(node.id) }, "✏️ 改图"),
+                        h(
+                          "button",
+                          {
+                            disabled: Boolean(cutoutBusyId),
+                            onClick: () => void handleCutoutNode(node),
+                            title: "离线 BiRefNet 秒抠透明底 PNG（前景文字与像素零重绘）",
+                          },
+                          isCutoutBusy ? "⏳ 抠图中…" : "✂️ 抠图",
+                        ),
                         h("button", { onClick: () => handleOpenCompare(node) }, "⇄ 对比"),
                         showUpscaleMenu
                           ? [
@@ -2982,7 +3532,7 @@ window.__ModuleLoader__.load({
                     : null,
                   h(
                     "div",
-                    { className: "dbc-node-frame" },
+                    { className: `dbc-node-frame ${isAlpha ? "dbc-node-frame--alpha" : ""}` },
                     selectedIds.length > 1 && isSelected
                       ? h("span", { className: "dbc-node-corner-tag dbc-node-corner-tag--ref" }, `参考 ${selIdx + 1}`)
                       : null,
@@ -2993,11 +3543,30 @@ window.__ModuleLoader__.load({
                           String(node.scale).toUpperCase(),
                         )
                       : null,
+                    node.pixelLocked
+                      ? h(
+                          "button",
+                          {
+                            type: "button",
+                            className: `dbc-node-corner-tag dbc-node-corner-tag--lock ${showingRaw ? "dbc-node-corner-tag--lock-raw" : ""}`,
+                            title: node.rawGeneratedPath
+                              ? "点击在「🔒 像素保护版」与「原始生成版」间一键切换对比"
+                              : "未标注区域已柔边锁死原图像素",
+                            onPointerDown: (e) => e.stopPropagation(),
+                            onClick: (e) => {
+                              e.stopPropagation();
+                              if (!node.rawGeneratedPath) return;
+                              setShowRawNodeIds((prev) => ({ ...prev, [node.id]: !prev[node.id] }));
+                            },
+                          },
+                          showingRaw ? "👁️ 原始生成" : "🔒 像素保护",
+                        )
+                      : null,
                     node.fallbackFrom
                       ? h(
                           "span",
                           {
-                            className: "dbc-node-corner-tag dbc-node-corner-tag--fallback",
+                            className: `dbc-node-corner-tag dbc-node-corner-tag--fallback ${node.pixelLocked ? "dbc-node-corner-tag--fallback-right" : ""}`,
                             title: node.fallbackReason || "已自动接力至 Gemini 网页端",
                           },
                           "⚡ 网页接力",
@@ -3005,11 +3574,30 @@ window.__ModuleLoader__.load({
                       : null,
                     h("img", {
                       className: "dbc-node-img",
-                      src: buildFileUrl(node.imagePath || node.url),
+                      src: buildFileUrl(displayImgPath),
                       alt: node.title || "画布图像",
                       draggable: false,
                     }),
                   ),
+                  showSingleToolbar
+                    ? h("div", {
+                        className: "dbc-resize-handle",
+                        title: "拖拽等比缩放大小",
+                        onPointerDown: (e) => {
+                          e.stopPropagation();
+                          if (e.button !== 0) return;
+                          resizeNodeRef.current = {
+                            nodeId: node.id,
+                            startX: e.clientX,
+                            startY: e.clientY,
+                            origW: cardW,
+                            origH: cardH,
+                            aspectRatio: cardW > 0 ? cardH / cardW : 1,
+                          };
+                          stageRef.current?.setPointerCapture?.(e.pointerId);
+                        },
+                      })
+                    : null,
                 );
               }),
 
