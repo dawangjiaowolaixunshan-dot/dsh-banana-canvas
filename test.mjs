@@ -1355,3 +1355,77 @@ test("runChatGptWebImageGeneration 三阶段落盘与 /providers-config 路由�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("openBananaCanvasEntry 传对象给 betterSidebar.openTab 并注册文件树与图片右键动作", () => {
+  const clientCode = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let loadedDef = null;
+  const mockReact = {
+    createElement: (type, props, ...children) => ({ type, props: props || {}, children }),
+    useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+    useEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+  };
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load: (def) => { loadedDef = def; } },
+      location: { origin: "http://127.0.0.1:50052", pathname: "/", search: "" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      React: mockReact,
+    },
+    console,
+    URL,
+    CustomEvent: class CustomEvent {
+      constructor(type, init) {
+        this.type = type;
+        this.detail = init?.detail;
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  vm.runInNewContext(clientCode, sandbox);
+  const mod = loadedDef.factory((id) => (id === "react" ? mockReact : {}));
+
+  const openCalls = [];
+  const fileActions = [];
+  const tabActions = [];
+  const fakeBs = {
+    registerTab: () => () => {},
+    registerFileAction: (d) => { fileActions.push(d); return () => {}; },
+    registerTabAction: (d) => { tabActions.push(d); return () => {}; },
+    openTab: (seed, scope) => { openCalls.push({ seed, scope }); },
+  };
+  const ctx = {
+    get: (k) => (k === "betterSidebar" ? fakeBs : null),
+    slots: { inject: () => () => {}, register: () => () => {} },
+    effect: (fn) => fn(),
+  };
+  mod.apply(ctx);
+
+  assert.equal(fileActions.length, 1);
+  assert.equal(fileActions[0].when({ path: "/tmp/demo.png", isDir: false }), true);
+  assert.equal(fileActions[0].when({ path: "/tmp/readme.md", isDir: false }), false);
+  assert.equal(tabActions.length, 1);
+
+  mod.openBananaCanvasEntry("sess-99", { imagePath: "/tmp/hero.png" });
+  assert.equal(openCalls.length, 1);
+  assert.equal(typeof openCalls[0].seed, "object");
+  assert.equal(openCalls[0].seed.type, "banana-canvas");
+  assert.equal(openCalls[0].seed.path, "/tmp/hero.png");
+  assert.equal(openCalls[0].scope.sessionId, "sess-99");
+
+  assert.equal(
+    mod.extractLocalPathFromUrlOrRaw("http://127.0.0.1:50052/plugins/finder-reveal/view?path=%2Ftmp%2F%E6%B5%8B%E8%AF%95.jpg"),
+    "/tmp/测试.jpg",
+  );
+  assert.equal(
+    mod.extractLocalPathFromUrlOrRaw("/plugins/agy-link/media?path=%2FUsers%2Fdemo%2Fa.png"),
+    "/Users/demo/a.png",
+  );
+});

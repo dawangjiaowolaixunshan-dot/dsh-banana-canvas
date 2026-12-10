@@ -262,31 +262,165 @@ window.__ModuleLoader__.load({
       return normalizePath(decoded);
     }
 
-    function openBananaCanvasEntry(preferredSessionId) {
+    const OPEN_IMAGE_EVENT = "dsh-banana-canvas:open-image";
+    const CTX_MENU_ID = "dsh-banana-canvas-ctxmenu";
+    const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)(?:$|[?#])/i;
+
+    function isImageFilePath(raw) {
+      const s = String(raw || "").trim();
+      if (!s) return false;
+      if (s.startsWith("data:image/")) return true;
+      return IMAGE_EXT_RE.test(s);
+    }
+
+    function extractLocalPathFromUrlOrRaw(raw) {
+      const s = String(raw || "").trim();
+      if (!s) return "";
+      if (s.startsWith("data:image/")) return s;
+      // 优先解析本地插件代理 URL 中的 ?path=... 参数（兼容 finder-reveal / agy-link / banana-canvas）
+      if (/[?&]path=/.test(s)) {
+        try {
+          const u = new URL(s, typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1");
+          const qp = u.searchParams.get("path") || u.searchParams.get("file") || u.searchParams.get("src");
+          if (qp) return normalizePath(qp);
+        } catch {}
+      }
+      if (/^file:\/\//i.test(s)) return normalizePath(s);
+      if (/^dsh-resource:\/\/file\//i.test(s)) {
+        return resolveDocumentImagePath(runtimeCtx, { resourceAddress: s });
+      }
+      if (/^(?:\/|[A-Za-z]:[\\/])/.test(s)) return normalizePath(s);
+      return "";
+    }
+
+    function extractImageSourceFromTarget(target) {
+      if (!target || typeof Element === "undefined") return "";
+      const el = target instanceof Element ? target : target.parentElement;
+      if (!el || el.closest(".dbc-root, #" + CTX_MENU_ID)) return "";
+
+      // 1. 直接点中 <img> 或图片容器内的 <img>
+      const img = el.tagName === "IMG" ? el : el.closest("img") || (el.matches?.("picture, figure, .agy-lightbox, [data-agy-link-enhanced]") ? el.querySelector("img") : null);
+      if (img) {
+        const candidates = [
+          img.getAttribute("data-path"),
+          img.getAttribute("data-file-path"),
+          img.getAttribute("data-filepath"),
+          img.getAttribute("data-local-path"),
+          img.closest("[data-path]")?.getAttribute("data-path"),
+          img.closest("[data-file-path]")?.getAttribute("data-file-path"),
+          img.closest("a[href]")?.getAttribute("href"),
+          img.getAttribute("src"),
+          img.currentSrc,
+        ];
+        for (const c of candidates) {
+          const extracted = extractLocalPathFromUrlOrRaw(c);
+          if (extracted && isImageFilePath(extracted)) return extracted;
+        }
+      }
+
+      // 2. 点中指向图片的链接或文件行
+      const anchor = el.closest("a[href], [data-path], [data-file-path], [data-filepath]");
+      if (anchor) {
+        const candidates = [
+          anchor.getAttribute("data-path"),
+          anchor.getAttribute("data-file-path"),
+          anchor.getAttribute("data-filepath"),
+          anchor.getAttribute("href"),
+          anchor.getAttribute("title"),
+        ];
+        for (const c of candidates) {
+          const extracted = extractLocalPathFromUrlOrRaw(c);
+          if (extracted && isImageFilePath(extracted)) return extracted;
+        }
+      }
+      return "";
+    }
+
+    function hasVisibleBananaCanvas() {
+      if (typeof document === "undefined") return false;
+      const roots = Array.from(document.querySelectorAll(".dbc-root"));
+      return roots.some((node) => {
+        try {
+          const r = node.getBoundingClientRect();
+          return r.width > 120 && r.height > 120;
+        } catch {
+          return false;
+        }
+      });
+    }
+
+    function dispatchOpenImageEvent(sessionId, imagePath) {
+      if (!imagePath || typeof window === "undefined") return;
+      try {
+        window.dispatchEvent(
+          new CustomEvent(OPEN_IMAGE_EVENT, {
+            detail: { sessionId: sessionId || detectCurrentSessionId(), imagePath },
+          }),
+        );
+      } catch {}
+    }
+
+    function openBananaCanvasEntry(preferredSessionId, opts = {}) {
       const sid = preferredSessionId || detectCurrentSessionId();
-      try {
-        if (runtimeBetterSidebar && typeof runtimeBetterSidebar.openTab === "function") {
-          runtimeBetterSidebar.openTab(BETTER_SIDEBAR_TAB_ID);
-          return true;
+      const imagePath = String(opts?.imagePath || "").trim();
+      const forceOverlay = Boolean(opts?.forceOverlay);
+
+      // 若画布当前已经在页面上可见且只是要打开一张图，直接热载入，无需重新切 tab
+      if (imagePath && !forceOverlay && hasVisibleBananaCanvas()) {
+        dispatchOpenImageEvent(sid, imagePath);
+        return true;
+      }
+
+      let attemptedHostOpen = false;
+      if (!forceOverlay) {
+        try {
+          if (runtimeBetterSidebar && typeof runtimeBetterSidebar.openTab === "function") {
+            runtimeBetterSidebar.openTab(
+              {
+                type: BETTER_SIDEBAR_TAB_ID,
+                title: "Banana 画布",
+                ...(imagePath ? { path: imagePath } : {}),
+              },
+              sid ? { sessionId: sid } : undefined,
+            );
+            attemptedHostOpen = true;
+          } else if (runtimeBetterSidebar && typeof runtimeBetterSidebar.selectTab === "function") {
+            runtimeBetterSidebar.selectTab(BETTER_SIDEBAR_TAB_ID);
+            attemptedHostOpen = true;
+          }
+        } catch {}
+
+        if (!attemptedHostOpen) {
+          try {
+            const sr = safeGetService(runtimeCtx, "sidebarRight");
+            if (sr && sid && typeof sr.openTabIn === "function") {
+              sr.openTabIn(sid, NATIVE_TAB_KIND);
+              attemptedHostOpen = true;
+            } else if (sr && typeof sr.openTab === "function") {
+              sr.openTab(NATIVE_TAB_KIND);
+              attemptedHostOpen = true;
+            }
+          } catch {}
         }
-        if (runtimeBetterSidebar && typeof runtimeBetterSidebar.selectTab === "function") {
-          runtimeBetterSidebar.selectTab(BETTER_SIDEBAR_TAB_ID);
-          return true;
+      }
+
+      if (attemptedHostOpen) {
+        if (imagePath) {
+          setTimeout(() => dispatchOpenImageEvent(sid, imagePath), 120);
         }
-      } catch {}
-      try {
-        const sr = safeGetService(runtimeCtx, "sidebarRight");
-        if (sr && typeof sr.openTab === "function") {
-          sr.openTab(NATIVE_TAB_KIND);
-          return true;
+        // 双保险：若 220ms 后宿主侧边栏仍未展开出可见画布，自动拉起全屏画布浮层，彻底告别按钮点不动
+        if (typeof openOverlayHandler === "function" && typeof setTimeout === "function") {
+          setTimeout(() => {
+            if (!hasVisibleBananaCanvas()) {
+              openOverlayHandler(sid, imagePath);
+            }
+          }, 220);
         }
-        if (sr && sid && typeof sr.openTabIn === "function") {
-          sr.openTabIn(sid, NATIVE_TAB_KIND);
-          return true;
-        }
-      } catch {}
+        return true;
+      }
+
       if (typeof openOverlayHandler === "function") {
-        openOverlayHandler(sid);
+        openOverlayHandler(sid, imagePath);
         return true;
       }
       return false;
@@ -1900,8 +2034,29 @@ window.__ModuleLoader__.load({
 
       return function BananaCanvasPanel(props) {
         const propSessionId = props?.scope?.sessionId || props?.sessionId || "";
-        const initialImagePath = props?.initialImagePath || "";
+        const propImagePath = props?.initialImagePath || props?.tab?.path || props?.path || "";
         const [sessionId, setSessionId] = useState(() => propSessionId || detectCurrentSessionId());
+        const [pendingImagePath, setPendingImagePath] = useState(() => propImagePath);
+        const [pendingNonce, setPendingNonce] = useState(0);
+        useEffect(() => {
+          if (propImagePath) {
+            setPendingImagePath(propImagePath);
+            setPendingNonce((n) => n + 1);
+          }
+        }, [propImagePath]);
+        useEffect(() => {
+          if (typeof window === "undefined") return undefined;
+          const onOpenImg = (ev) => {
+            const detail = ev?.detail || {};
+            if (!detail.imagePath) return;
+            if (detail.sessionId && detail.sessionId !== sessionId) return;
+            handledInitialKeyRef.current = "";
+            setPendingImagePath(detail.imagePath);
+            setPendingNonce((n) => n + 1);
+          };
+          window.addEventListener(OPEN_IMAGE_EVENT, onOpenImg);
+          return () => window.removeEventListener(OPEN_IMAGE_EVENT, onOpenImg);
+        }, [sessionId]);
         const [stateLoaded, setStateLoaded] = useState(false);
         const [viewport, setViewport] = useState({ x: 48, y: 48, zoom: 1 });
         const [nodes, setNodes] = useState([]);
@@ -2053,17 +2208,22 @@ window.__ModuleLoader__.load({
             .catch(() => {});
         }, [sessionId, loadState, refreshHealth]);
 
-        // 右侧栏点开图片即刻定位或直登并居中聚焦
+        // 右侧栏点开图片 / 右键在画布中打开：即刻定位或直登并居中聚焦
         useEffect(() => {
-          if (!stateLoaded || !initialImagePath) return;
-          const targetNorm = normalizePath(initialImagePath);
+          if (!stateLoaded || !pendingImagePath) return;
+          const targetRaw = String(pendingImagePath || "").trim();
+          if (!targetRaw) return;
+          const isDataUrl = targetRaw.startsWith("data:image/");
+          const targetNorm = isDataUrl ? targetRaw : normalizePath(targetRaw);
           if (!targetNorm) return;
-          const key = `${sessionId}::${targetNorm}`;
+          const key = `${sessionId}::${targetNorm}::${pendingNonce}`;
           if (handledInitialKeyRef.current === key) return;
           handledInitialKeyRef.current = key;
 
           const currentNodes = latestStateRef.current.nodes || [];
-          const existing = currentNodes.find((n) => normalizePath(n.imagePath) === targetNorm);
+          const existing = isDataUrl
+            ? null
+            : currentNodes.find((n) => normalizePath(n.imagePath) === targetNorm);
           if (existing) {
             setSelectedIds([existing.id]);
             requestAnimationFrame(() => focusNodeInViewport(existing));
@@ -2076,7 +2236,11 @@ window.__ModuleLoader__.load({
               const resp = await fetch(apiUrl("/plugins/banana-canvas/upload"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ sessionId, localPath: targetNorm }),
+                body: JSON.stringify(
+                  isDataUrl
+                    ? { sessionId, dataUrl: targetNorm, fileName: `image-${Date.now()}.png` }
+                    : { sessionId, localPath: targetNorm },
+                ),
               });
               const data = await resp.json();
               if (cancelled || !data?.ok) {
@@ -2137,7 +2301,7 @@ window.__ModuleLoader__.load({
           return () => {
             cancelled = true;
           };
-        }, [stateLoaded, initialImagePath, sessionId, focusNodeInViewport, showToast]);
+        }, [stateLoaded, pendingImagePath, pendingNonce, sessionId, focusNodeInViewport, showToast]);
 
         // 轮询运行中任务
         useEffect(() => {
@@ -3190,7 +3354,7 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function mountFullscreenOverlay(BananaCanvasPanel, sessionId) {
+    function mountFullscreenOverlay(BananaCanvasPanel, sessionId, initialImagePath = "") {
       if (typeof document === "undefined") return;
       const React = resolveReact();
       let ReactDOMClient = null;
@@ -3200,7 +3364,10 @@ window.__ModuleLoader__.load({
       if (!React || !ReactDOMClient || typeof ReactDOMClient.createRoot !== "function") return;
 
       let container = document.getElementById(OVERLAY_ROOT_ID);
-      if (container) return;
+      if (container) {
+        if (initialImagePath) dispatchOpenImageEvent(sessionId, initialImagePath);
+        return;
+      }
       container = document.createElement("div");
       container.id = OVERLAY_ROOT_ID;
       document.body.appendChild(container);
@@ -3214,6 +3381,7 @@ window.__ModuleLoader__.load({
       root.render(
         React.createElement(BananaCanvasPanel, {
           sessionId,
+          initialImagePath,
           initialFullscreen: true,
           onCloseOverlay: closeOverlay,
         }),
@@ -3282,7 +3450,7 @@ window.__ModuleLoader__.load({
         const cleanups = [];
 
         if (BananaCanvasPanel) {
-          openOverlayHandler = (sid) => mountFullscreenOverlay(BananaCanvasPanel, sid);
+          openOverlayHandler = (sid, imagePath = "") => mountFullscreenOverlay(BananaCanvasPanel, sid, imagePath);
         }
 
         // 路线 0：接管右侧栏图片文档预览（点开图片即刻启动画布）
@@ -3307,20 +3475,78 @@ window.__ModuleLoader__.load({
           console.warn("[dsh-banana-canvas] 注册 sidebar.right.tab.document 渲染器失败:", err);
         }
 
-        // 路线 1：注册 dsh-better-sidebar 页签
+        // 路线 1：注册 dsh-better-sidebar 页签 + 文件树右键动作 + 图片页签顶部动作
         let betterSidebarDisposer = null;
         const mountBetterSidebarTab = (bs) => {
           if (!bs || typeof bs.registerTab !== "function" || betterSidebarDisposer || !BananaCanvasPanel || !h) return;
           runtimeBetterSidebar = bs;
-          betterSidebarDisposer = bs.registerTab({
-            id: BETTER_SIDEBAR_TAB_ID,
-            title: "Banana 画布",
-            description: "无限画布 · 生图、圈选改图与对比",
-            icon: () => h("span", { style: { fontSize: "14px", lineHeight: 1 } }, "🍌"),
-            order: 36,
-            single: true,
-            component: BananaCanvasPanel,
-          });
+          const bsCleanups = [];
+          try {
+            const dTab = bs.registerTab({
+              id: BETTER_SIDEBAR_TAB_ID,
+              title: "Banana 画布",
+              description: "无限画布 · 生图、圈选改图与对比",
+              icon: () => h("span", { style: { fontSize: "14px", lineHeight: 1 } }, "🍌"),
+              order: 36,
+              single: true,
+              component: BananaCanvasPanel,
+            });
+            if (typeof dTab === "function") bsCleanups.push(dTab);
+          } catch (err) {
+            console.warn("[dsh-banana-canvas] registerTab 失败:", err);
+          }
+          // 文件树图片右键菜单 + 悬停快捷图标
+          if (typeof bs.registerFileAction === "function") {
+            try {
+              const dFileAction = bs.registerFileAction({
+                id: "banana-canvas-open-image",
+                label: "在 Banana 画布中打开",
+                title: "在 Banana 画布中打开",
+                icon: () => h("span", { style: { fontSize: "13px", lineHeight: 1 } }, "🍌"),
+                row: true,
+                order: 12,
+                when: ({ path, isDir }) => !isDir && isImageFilePath(path),
+                run: ({ path, root, sessionId: sid }) => {
+                  const raw = String(path || "").trim();
+                  const full =
+                    raw.startsWith("/") || /^[A-Za-z]:[\\/]/.test(raw)
+                      ? normalizePath(raw)
+                      : root
+                        ? normalizePath(`${String(root).replace(/\/+$/, "")}/${raw.replace(/^\/+/, "")}`)
+                        : normalizePath(raw);
+                  if (full) openBananaCanvasEntry(sid, { imagePath: full });
+                },
+              });
+              if (typeof dFileAction === "function") bsCleanups.push(dFileAction);
+            } catch (err) {
+              console.warn("[dsh-banana-canvas] registerFileAction 失败:", err);
+            }
+          }
+          // 图片预览页签右上角快捷按钮
+          if (typeof bs.registerTabAction === "function") {
+            try {
+              const dTabAction = bs.registerTabAction({
+                id: "banana-canvas-edit-tab",
+                label: "画布改图",
+                title: "在 Banana 画布中打开并改图",
+                icon: () => h("span", { style: { fontSize: "13px", lineHeight: 1 } }, "🍌"),
+                order: 12,
+                when: ({ path, isDir, tabType }) => !isDir && tabType !== BETTER_SIDEBAR_TAB_ID && isImageFilePath(path),
+                run: ({ path, sessionId: sid }) => {
+                  const full = resolveDocumentImagePath(ctx, { resourceAddress: path, sessionId: sid });
+                  if (full) openBananaCanvasEntry(sid, { imagePath: full });
+                },
+              });
+              if (typeof dTabAction === "function") bsCleanups.push(dTabAction);
+            } catch (err) {
+              console.warn("[dsh-banana-canvas] registerTabAction 失败:", err);
+            }
+          }
+          betterSidebarDisposer = () => {
+            for (const fn of bsCleanups) {
+              try { fn(); } catch {}
+            }
+          };
         };
         try {
           const directBs = safeGetService(ctx, "betterSidebar");
@@ -3406,6 +3632,116 @@ window.__ModuleLoader__.load({
           console.warn("[dsh-banana-canvas] 挂载顶栏画布按钮失败:", err);
         }
 
+        // 路线 4：全局图片右键菜单（聊天图片 / Markdown 链接 / 放大灯箱大图 右键一键在 Banana 画布中打开）
+        if (typeof document !== "undefined") {
+          const dismissCtxMenu = () => {
+            document.getElementById(CTX_MENU_ID)?.remove();
+          };
+          const showImageContextMenu = (x, y, imagePath) => {
+            dismissCtxMenu();
+            const menu = document.createElement("div");
+            menu.id = CTX_MENU_ID;
+            menu.style.cssText = [
+              "position:fixed",
+              "z-index:2147483647",
+              `left:${Math.max(8, Math.min(window.innerWidth - 224, x))}px`,
+              `top:${Math.max(8, Math.min(window.innerHeight - 96, y))}px`,
+              "min-width:208px",
+              "padding:5px",
+              "border-radius:12px",
+              "background:rgba(24,24,28,0.94)",
+              "color:#f4f4f5",
+              "border:1px solid rgba(255,255,255,0.16)",
+              "box-shadow:0 12px 32px rgba(0,0,0,0.36)",
+              "backdrop-filter:blur(16px)",
+              "-webkit-backdrop-filter:blur(16px)",
+              "font-family:-apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif",
+              "font-size:13px",
+              "user-select:none",
+            ].join(";");
+
+            const makeItem = (icon, label, onClick) => {
+              const btn = document.createElement("button");
+              btn.type = "button";
+              btn.style.cssText = [
+                "display:flex",
+                "align-items:center",
+                "gap:8px",
+                "width:100%",
+                "padding:8px 10px",
+                "border:none",
+                "border-radius:8px",
+                "background:transparent",
+                "color:#f4f4f5",
+                "font-size:13px",
+                "font-weight:500",
+                "text-align:left",
+                "cursor:pointer",
+              ].join(";");
+              btn.textContent = `${icon} ${label}`;
+              btn.addEventListener("mouseenter", () => {
+                btn.style.background = "rgba(255,255,255,0.12)";
+              });
+              btn.addEventListener("mouseleave", () => {
+                btn.style.background = "transparent";
+              });
+              btn.addEventListener("click", (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                dismissCtxMenu();
+                onClick();
+              });
+              return btn;
+            };
+
+            menu.appendChild(
+              makeItem("🍌", "在 Banana 画布中打开", () => {
+                openBananaCanvasEntry(detectCurrentSessionId(), { imagePath });
+              }),
+            );
+
+            if (!imagePath.startsWith("data:image/")) {
+              menu.appendChild(
+                makeItem("📂", "在访达中显示", () => {
+                  fetch(apiUrl("/plugins/banana-canvas/reveal"), {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ path: imagePath }),
+                  }).catch(() => {});
+                }),
+              );
+            }
+
+            document.body.appendChild(menu);
+          };
+
+          const onGlobalContextMenu = (e) => {
+            const imagePath = extractImageSourceFromTarget(e.target);
+            if (!imagePath) return;
+            e.preventDefault();
+            e.stopPropagation();
+            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+            showImageContextMenu(e.clientX, e.clientY, imagePath);
+          };
+          const onGlobalPointerDown = (e) => {
+            const menu = document.getElementById(CTX_MENU_ID);
+            if (menu && !menu.contains(e.target)) dismissCtxMenu();
+          };
+          const onGlobalKeyDown = (e) => {
+            if (e.key === "Escape") dismissCtxMenu();
+          };
+
+          document.addEventListener("contextmenu", onGlobalContextMenu, true);
+          document.addEventListener("pointerdown", onGlobalPointerDown, true);
+          document.addEventListener("keydown", onGlobalKeyDown, true);
+          cleanups.push(() => {
+            dismissCtxMenu();
+            document.removeEventListener("contextmenu", onGlobalContextMenu, true);
+            document.removeEventListener("pointerdown", onGlobalPointerDown, true);
+            document.removeEventListener("keydown", onGlobalKeyDown, true);
+          });
+        }
+
         return () => {
           openOverlayHandler = null;
           if (nativeRetryTimer) clearTimeout(nativeRetryTimer);
@@ -3444,6 +3780,8 @@ window.__ModuleLoader__.load({
     exports.DOC_PREVIEW_EXTENSIONS = DOC_PREVIEW_EXTENSIONS;
     exports.normalizePath = normalizePath;
     exports.resolveDocumentImagePath = resolveDocumentImagePath;
+    exports.openBananaCanvasEntry = openBananaCanvasEntry;
+    exports.extractLocalPathFromUrlOrRaw = extractLocalPathFromUrlOrRaw;
     return module.exports;
   },
 });
