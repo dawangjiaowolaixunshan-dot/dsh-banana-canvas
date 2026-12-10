@@ -20,6 +20,7 @@ import {
   UsageTracker,
   buildLocalAiImageArgs,
   executeWithProviderRouter,
+  isAntiBotOrRiskError,
   isQuotaExhaustedError,
   parseMcpResponseBody,
   runChatGptWebImageGeneration,
@@ -322,6 +323,7 @@ test("端到端 HTTP 路由：上传、圈选改图、血缘连线、超分、�
       await rt.handlers.handleGenerate(
         makeMockReq("POST", "/plugins/banana-canvas/generate", {
           sessionId: "sess-1",
+          provider: "gflow",
           mode: "i2i",
           prompt: "保持棚拍光线",
           model: "nano3",
@@ -776,6 +778,30 @@ test("isQuotaExhaustedError 精准识别中英文限流与配额耗尽错误", (
   }
 });
 
+test("isAntiBotOrRiskError 精准识别中英文反人机与风控错误", () => {
+  const positives = [
+    "Google reCAPTCHA challenge required",
+    "Blocked by Cloudflare Turnstile captcha",
+    "Unusual traffic detected from your computer network",
+    "Please verify you are human before continuing",
+    "触发谷歌反人机验证，请手动完成人机身份验证",
+    "上传素材触发风控拦截，需要安全验证",
+  ];
+  for (const msg of positives) {
+    assert.equal(isAntiBotOrRiskError(msg), true, `应识别为反人机/风控错误：${msg}`);
+  }
+
+  const negatives = [
+    "参考图路径无效",
+    "提示词不能为空",
+    "Invalid aspect ratio parameter",
+    "HTTP 429 Too Many Requests",
+  ];
+  for (const msg of negatives) {
+    assert.equal(isAntiBotOrRiskError(msg), false, `不应误判为反人机错误：${msg}`);
+  }
+});
+
 test("executeWithProviderRouter 智能接力：直出、满 60 张自动切、限流自动切与非限流原样报错", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-router-"));
   try {
@@ -844,7 +870,53 @@ test("executeWithProviderRouter 智能接力：直出、满 60 张自动切、�
       assert.equal(tracker.getTodayUsage()["gemini-web"], 1);
     }
 
-    // 4. GFlow 报普通错误时不静默乱切
+    // 4. 带参考图上传时自动跳过无头 GFlow，直接无缝切 Gemini 网页端（BrowserOS neo）
+    {
+      const tracker = new UsageTracker({ baseDir: join(tmp, "u4-refs"), gflowDailyLimit: 60 });
+      let gflowCalled = false;
+      const res = await executeWithProviderRouter({
+        provider: "auto",
+        hasRefs: true,
+        usageTracker: tracker,
+        execGflow: async () => {
+          gflowCalled = true;
+          return { ok: true, images: [{ local_path: "/g.png" }] };
+        },
+        execGeminiWeb: async () => ({
+          ok: true,
+          model: "nano-banana-web",
+          images: [{ local_path: "/web-refs.png" }],
+        }),
+      });
+      assert.equal(gflowCalled, false);
+      assert.equal(res.provider, "gemini-web");
+      assert.equal(res.fallbackFrom, "gflow");
+      assert.match(res.fallbackReason, /参考图上传.*BrowserOS neo/);
+      assert.equal(tracker.getTodayUsage()["gemini-web"], 1);
+    }
+
+    // 5. GFlow 命中反人机/风控验证报错时自动无缝切 Gemini 网页端（BrowserOS neo）
+    {
+      const tracker = new UsageTracker({ baseDir: join(tmp, "u5-antibot"), gflowDailyLimit: 60 });
+      const res = await executeWithProviderRouter({
+        provider: "auto",
+        usageTracker: tracker,
+        execGflow: async () => {
+          throw new Error("reCAPTCHA challenge triggered: unusual traffic detected");
+        },
+        execGeminiWeb: async () => ({
+          ok: true,
+          model: "nano-banana-web",
+          images: [{ local_path: "/web-antibot.png" }],
+        }),
+      });
+      assert.equal(res.provider, "gemini-web");
+      assert.equal(res.fallbackFrom, "gflow");
+      assert.match(res.fallbackReason, /反人机\/风控.*BrowserOS neo/);
+      assert.equal(tracker.getTodayUsage()["gemini-web"], 1);
+    }
+
+    // 6. GFlow 报普通错误时不静默乱切
     {
       const tracker = new UsageTracker({ baseDir: join(tmp, "u4"), gflowDailyLimit: 60 });
       let webCalled = false;

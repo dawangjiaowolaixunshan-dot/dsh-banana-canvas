@@ -1364,6 +1364,7 @@ export function createBananaCanvasRuntime({
     try {
       const result = await executeWithProviderRouter({
         provider: job.requestedProvider,
+        hasRefs: Array.isArray(refs) && refs.length > 0,
         usageTracker,
         allowLocalAiFallback,
         onProgress,

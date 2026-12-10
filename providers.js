@@ -280,6 +280,22 @@ export function isQuotaExhaustedError(errorText) {
   return QUOTA_ERROR_PATTERNS.some((re) => re.test(text));
 }
 
+const ANTI_BOT_ERROR_PATTERNS = [
+  /recaptcha|hcaptcha|turnstile|captcha/i,
+  /anti[-_\s]?bot|bot\s*(?:check|detection|challenge|blocked)/i,
+  /unusual\s+traffic|suspicious\s+activity/i,
+  /verify\s+(?:you\s+are|that\s+you(?:'re|\s+are))\s+(?:a\s+)?human/i,
+  /i(?:'m|\s+am)\s+not\s+a\s+robot/i,
+  /security\s+challenge|human\s+verification/i,
+  /人机(?:身份)?验证|反人机|反爬虫|验证您是真人|行为验证|安全验证|异常流量|触发风控|风控拦截/,
+];
+
+export function isAntiBotOrRiskError(errorText) {
+  const text = String(errorText || "").trim();
+  if (!text) return false;
+  return ANTI_BOT_ERROR_PATTERNS.some((re) => re.test(text));
+}
+
 // ============================================================================
 // 3. BrowserOS neo MCP 客户端 & Gemini 网页端生图通道
 // ============================================================================
@@ -2022,6 +2038,7 @@ export async function runChatGptWebImageGeneration({
 
 export async function executeWithProviderRouter({
   provider = "auto",
+  hasRefs = false,
   usageTracker,
   execGflow,
   execGeminiWeb,
@@ -2097,7 +2114,10 @@ export async function executeWithProviderRouter({
   const dailyLimit = usageTracker?.gflowDailyLimit ?? DEFAULT_GFLOW_DAILY_LIMIT;
   let fallbackReason = "";
 
-  if (!dailyReached) {
+  if (hasRefs) {
+    fallbackReason = "本次包含参考图上传，为避免无头 GFlow 触发反人机风控，已自动切至 BrowserOS neo（Gemini 网页端）";
+    onProgress?.(`⚡ ${fallbackReason}`);
+  } else if (!dailyReached) {
     try {
       const res = await execGflow();
       return recordSuccess("gflow", {
@@ -2108,10 +2128,14 @@ export async function executeWithProviderRouter({
       });
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
-      if (!isQuotaExhaustedError(errMsg) && !/ENOENT|not found|未安装/i.test(errMsg)) {
+      const isAntiBot = isAntiBotOrRiskError(errMsg);
+      const isQuotaOrMissing = isQuotaExhaustedError(errMsg) || /ENOENT|not found|未安装/i.test(errMsg);
+      if (!isAntiBot && !isQuotaOrMissing) {
         throw err;
       }
-      fallbackReason = `GFlow 不可用或配额耗尽（${errMsg.slice(0, 80)}），已自动接力至 Gemini 网页端`;
+      fallbackReason = isAntiBot
+        ? `GFlow 触发反人机/风控验证（${errMsg.slice(0, 80)}），已自动无缝切至 BrowserOS neo（Gemini 网页端）`
+        : `GFlow 不可用或配额耗尽（${errMsg.slice(0, 80)}），已自动接力至 Gemini 网页端`;
       onProgress?.(`⚡ ${fallbackReason}`);
     }
   } else {
