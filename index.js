@@ -2894,9 +2894,47 @@ function safeCtxGet(ctx, key) {
   }
 }
 
-function mountRoutes(scope, webServer, runtime) {
+export function checkDshConnectionRejection(connection, req) {
+  if (!connection) return 401;
+  if (typeof connection.requestRejection === "function") {
+    return connection.requestRejection(req);
+  }
+  if (typeof connection.admit === "function") {
+    const admission = connection.admit(req);
+    return admission && "rejection" in admission ? admission.rejection : undefined;
+  }
+  return 401;
+}
+
+export function guardDshRouteHandler(connection, handler) {
+  return (req, res) => {
+    const rejection = checkDshConnectionRejection(connection, req);
+    if (rejection !== undefined) {
+      res.writeHead(rejection, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      res.end(rejection === 401 ? "unauthorized" : "forbidden");
+      return;
+    }
+    return handler(req, res);
+  };
+}
+
+function hasDshConnectionGate(connection) {
+  return Boolean(
+    connection &&
+      (typeof connection.requestRejection === "function" || typeof connection.admit === "function"),
+  );
+}
+
+function mountRoutes(scope, webServer, connection, runtime) {
   if (!webServer || typeof webServer.register !== "function") return false;
-  const routes = runtime.getRoutes();
+  if (!hasDshConnectionGate(connection)) return false;
+  const routes = runtime.getRoutes().map((route) => ({
+    ...route,
+    handler: guardDshRouteHandler(connection, route.handler),
+  }));
   const registerAll = () => {
     const disposers = routes.map((route) => webServer.register(route));
     return () => {
@@ -2936,14 +2974,16 @@ export function apply(ctx, config = {}) {
 
   let routesMounted = false;
   const directWs = safeCtxGet(ctx, "webServer");
-  if (directWs) {
-    routesMounted = mountRoutes(ctx, directWs, runtime);
+  const directConn = safeCtxGet(ctx, "connection");
+  if (directWs && directConn) {
+    routesMounted = mountRoutes(ctx, directWs, directConn, runtime);
   }
   if (!routesMounted && typeof ctx?.inject === "function") {
-    ctx.inject(["webServer"], (sub) => {
+    ctx.inject(["webServer", "connection"], (sub) => {
       if (routesMounted) return;
       const ws = safeCtxGet(sub, "webServer");
-      if (ws) routesMounted = mountRoutes(sub, ws, runtime);
+      const conn = safeCtxGet(sub, "connection");
+      if (ws && conn) routesMounted = mountRoutes(sub, ws, conn, runtime);
     });
   }
 

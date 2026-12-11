@@ -11,8 +11,10 @@ import {
   buildCompositeBlendPrompt,
   buildGflowArgs,
   buildGflowVideoArgs,
+  checkDshConnectionRejection,
   createBananaCanvasRuntime,
   detectImageDimensions,
+  guardDshRouteHandler,
   isPathAllowedForRead,
   parseGflowJsonOutput,
 } from "./index.js";
@@ -473,6 +475,9 @@ test("插件 apply 注册路由与 /canvas 斜杠命令", async () => {
         routes.push(route);
         return () => {};
       },
+    },
+    connection: {
+      requestRejection: () => undefined,
     },
     commands: {
       register: (cmd) => {
@@ -1919,6 +1924,9 @@ test("GET /summary、POST /arrange、/canvas list|arrange|batch 与原生工具�
       webServer: {
         register: () => () => {},
       },
+      connection: {
+        requestRejection: () => undefined,
+      },
       effect: () => {},
     };
     apply(ctx, { runtime: rt });
@@ -2101,4 +2109,70 @@ test("state.frames 画板分组框持久化读写与老版本状态兼容", asyn
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / admit）并默认拒绝裸奔", () => {
+  // 1) 缺少 connection 服务时不挂载 HTTP 路由
+  const unguarded = [];
+  apply({
+    webServer: { register: (r) => { unguarded.push(r); return () => {}; } },
+    effect: (fn) => fn(),
+  });
+  assert.equal(unguarded.length, 0);
+
+  // 2) 通过 ctx.inject(["webServer", "connection"]) 挂载后，未认证(401)/跨站(403)直接拦下
+  const mounted = [];
+  let injectDeps = null;
+  let currentRejection = 401;
+  apply({
+    inject(deps, cb) {
+      injectDeps = deps;
+      cb({
+        webServer: { register: (r) => { mounted.push(r); return () => {}; } },
+        connection: { requestRejection: () => currentRejection },
+        effect: (fn) => fn(),
+      });
+    },
+    effect: (fn) => fn(),
+  });
+
+  assert.deepEqual(injectDeps, ["webServer", "connection"]);
+  assert.ok(mounted.length >= 11);
+
+  for (const r of mounted) {
+    let status = 0;
+    let body = "";
+    r.handler(
+      { method: "GET", url: r.path, headers: {} },
+      {
+        writeHead(code) { status = code; },
+        end(chunk = "") { body += String(chunk); },
+      },
+    );
+    assert.equal(status, 401, `${r.path} 必须拒绝 401 未认证请求`);
+    assert.equal(body, "unauthorized");
+  }
+
+  currentRejection = 403;
+  let st403 = 0;
+  let body403 = "";
+  mounted[0].handler(
+    { method: "POST", url: mounted[0].path, headers: {} },
+    {
+      writeHead(code) { st403 = code; },
+      end(chunk = "") { body403 += String(chunk); },
+    },
+  );
+  assert.equal(st403, 403);
+  assert.equal(body403, "forbidden");
+
+  // 3) 兼容仅实现 admit 的宿主与正常放行
+  assert.equal(checkDshConnectionRejection({ admit: () => ({ rejection: 403 }) }, {}), 403);
+  assert.equal(checkDshConnectionRejection({ admit: () => ({ peer: {} }) }, {}), undefined);
+  let passed = false;
+  guardDshRouteHandler({ requestRejection: () => undefined }, () => { passed = true; })(
+    {},
+    { writeHead() {}, end() {} },
+  );
+  assert.equal(passed, true);
 });
