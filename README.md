@@ -89,11 +89,34 @@ dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-banana-canvas
 
 安装完成后按 `Cmd + Q` 彻底重启一次 DSH 桌面端即可生效。
 
-> **给非技术朋友的一键代装指南**：仓库根目录附带 [INSTALL_FOR_FRIEND.md](./INSTALL_FOR_FRIEND.md)，直接把说明交给 AI 编程助手即可按步骤全自动安装、打通 `gflow-cli` Nano Banana 3 补丁并完成自检。
+### 可选：打通 `gflow-cli`（Nano Banana 3 免费主力 2K/视频通道）
+
+若希望启用免费的 Google Flow 通道（不装也可直接使用画布右上角 `⚙ 通道` 里的 OpenAI 兼容接口或网页通道）：
+
+```bash
+# 1. 安装 gflow-cli
+uv tool install gflow-cli
+
+# 2. 应用本插件自带的幂等补丁，开启 Nano Banana 3 支持
+python3 ./scripts/apply-gflow-nano3-patch.py --apply
+python3 ./scripts/apply-gflow-nano3-patch.py --check
+
+# 3. 检查并登录 Google Flow 账号
+gflow auth status
+# 若未登录，执行：gflow auth login
+```
+
+### 卸载方式
+
+```bash
+dsh plugin remove dsh-banana-canvas
+```
+
+执行后重启 DSH 桌面端即可干净移除。
 
 ---
 
-## 维护脚本与本地测试 / Scripts & Testing
+## 维护脚本、常见问题与本地测试 / Scripts & Testing
 
 ```bash
 # 运行全部自动化测试
@@ -102,7 +125,7 @@ npm test
 # 只读检查本机 gflow-cli 的 Nano Banana 3 补丁状态
 python3 ./scripts/apply-gflow-nano3-patch.py --check
 
-# 若 gflow-cli 升级后补丁被覆盖，重新安全应用
+# 若执行 gflow update 后提示不认识 nano3，重新安全应用补丁即可恢复
 python3 ./scripts/apply-gflow-nano3-patch.py --apply
 ```
 
